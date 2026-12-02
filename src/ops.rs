@@ -615,6 +615,65 @@ pub fn similar_hint(xs: &[Similar]) -> Option<String> {
     Some(format!("possible duplicates, update one instead if it holds the same fact: {}", items.join(", ")))
 }
 
+/// Tags an import stamps on every note, so sharing them says nothing about the content.
+const PLAIN_TAGS: [&str; 2] = ["imported", "claude-memory"];
+
+/// The words of a preference's title, summary, said and text, without stopwords, short words, numbers and kind names.
+fn pref_terms(n: &Note) -> Vec<String> {
+    let said = n.field("said").and_then(crate::note::yaml_scalar_string).unwrap_or_default();
+    let summary = n.field("summary").and_then(crate::note::yaml_scalar_string).unwrap_or_default();
+    let mut out: Vec<String> = vec![];
+    for t in search::tokenize(&format!("{} {summary} {said} {}", n.title, n.body)) {
+        if t.chars().count() > 2 && !t.chars().all(|c| c.is_ascii_digit()) && !crate::recall::STOPWORDS.contains(&t.as_str()) && t != "feedback" && t != "user" && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Preferences (feedback and user notes) of the same project or global that talk about the same things as the new
+/// preference `n`, so it may contradict them: three shared words covering a quarter of the shorter note, or two with a
+/// shared tag or path glob. At most SIMILAR_MAX, strongest first, none of `skip` (what `similar` named already).
+pub fn pref_overlap(v: &Vault, n: &Note, skip: &[String]) -> Vec<Similar> {
+    if !is_pref(n) {
+        return vec![];
+    }
+    let all = v.load_notes();
+    let lapsed = crate::lifecycle::Lapsed::of(&all);
+    let mine = pref_terms(n);
+    let mut hits: Vec<(f64, Similar)> = all
+        .into_iter()
+        .filter(|x| x.id != n.id && is_pref(x) && !x.is_archived() && !lapsed.hides(x) && !skip.contains(&x.id))
+        .filter(|x| (x.project == n.project || x.project.is_none()) && !n.links.iter().any(|l| l.to == x.id))
+        .filter_map(|x| {
+            let theirs = pref_terms(&x);
+            let shared: Vec<String> = mine.iter().filter(|a| theirs.iter().any(|b| same_term(a, b))).cloned().collect();
+            let tags = n.tags.iter().any(|t| !PLAIN_TAGS.contains(&t.as_str()) && x.has_tag(t));
+            let globs = n.path_globs().iter().any(|g| x.path_globs().contains(g));
+            let cover = shared.len() as f64 / mine.len().min(theirs.len()).max(1) as f64;
+            let close = (shared.len() >= 3 && cover >= 0.25) || (shared.len() >= 2 && (tags || globs));
+            close.then(|| (cover + if tags || globs { 0.2 } else { 0.0 }, Similar { note: x, shared }))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.note.updated.cmp(&a.1.note.updated)));
+    hits.into_iter().take(SIMILAR_MAX).map(|h| h.1).collect()
+}
+
+/// `may contradict <id> "<title>" (shares ...), ...`, with the command that retires the old one when the new one replaces it.
+pub fn pref_hint(n: &Note, xs: &[Similar]) -> Option<String> {
+    if xs.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = xs
+        .iter()
+        .map(|x| {
+            let shares = x.shared.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            format!("may contradict {} \"{}\" (shares {shares}), if this one replaces it: `breadcrumb update {} --supersedes {}`", x.note.id, crate::util::truncate_chars(&crate::util::one_line(&x.note.title), 60), n.id, x.note.id)
+        })
+        .collect();
+    Some(items.join("\n"))
+}
+
 /// A project gotcha or decision with no path glob, which `brief` and the file hook can only find by glob.
 pub fn paths_hint(n: &Note) -> Option<String> {
     let unreachable = matches!(n.kind.as_str(), "gotcha" | "decision") && n.project.is_some() && n.path_globs().is_empty();

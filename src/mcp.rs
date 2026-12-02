@@ -403,7 +403,11 @@ impl Server {
                 for h in [crate::kind::kind_hint(&n).map(String::from), ops::paths_hint(&n)].into_iter().flatten() {
                     out.push_str(&format!("\n{h}"));
                 }
-                if let Some(h) = ops::similar_hint(&ops::similar(&v, &n)) {
+                let alike = ops::similar(&v, &n);
+                if let Some(h) = ops::similar_hint(&alike) {
+                    out.push_str(&format!("\n{h}"));
+                }
+                if let Some(h) = ops::pref_hint(&n, &ops::pref_overlap(&v, &n, &alike.iter().map(|x| x.note.id.clone()).collect::<Vec<_>>())) {
                     out.push_str(&format!("\n{h}"));
                 }
                 if n.kind == ops::HANDOFF {
