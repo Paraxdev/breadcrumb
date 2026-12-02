@@ -77,6 +77,9 @@ pub struct Entry {
     /// What gh said of the run just now, `list` and the digest ask it before marking the entry stale. Never stored.
     #[serde(skip)]
     pub live: Option<ci::RunRow>,
+    /// The gate branch already holds the sha and nothing moved the entry for a day, see `mark_landed`. Never stored.
+    #[serde(skip)]
+    pub landed: bool,
 }
 
 /// One read of an entry's run. `result` is green, red or infra, an earlier attempt found when a rerun is read may also be
@@ -520,8 +523,13 @@ fn row(v: &Vault, entries: &[Entry], i: usize, e: &Entry) -> String {
 }
 
 fn list_text(v: &Vault, entries: &[Entry], parked: &[Parked], all: bool) -> String {
-    let shown: Vec<(usize, &Entry)> = entries.iter().enumerate().filter(|(_, e)| all || e.state != "green").collect();
-    let mut s = if shown.is_empty() { "the landing queue is empty".to_string() } else { shown.iter().map(|(i, e)| row(v, entries, *i, e)).collect::<Vec<_>>().join("\n") };
+    let shown: Vec<(usize, &Entry)> = entries.iter().enumerate().filter(|(_, e)| all || (e.state != "green" && !e.landed)).collect();
+    let mut s = if shown.is_empty() { "the landing queue is empty".to_string() } else { shown.iter().map(|(i, e)| row(v, entries, *i, e) + if e.landed { ", on the gate branch already" } else { "" }).collect::<Vec<_>>().join("\n") };
+    let landed = landed_line(&entries.iter().collect::<Vec<_>>(), all);
+    if !landed.is_empty() {
+        s.push('\n');
+        s.push_str(landed.trim_end());
+    }
     if !parked.is_empty() {
         s.push_str("\nparked approvals, each attaches when `crumb land add` queues its sha:");
         for p in parked {
@@ -793,7 +801,8 @@ pub fn run(v: &Vault, project: Option<&str>, req: Req) -> Result<Outcome> {
         Op::List { all } => {
             let (mut entries, parked, settled) = current(v, &slug)?;
             ask_live(v, &slug, &mut entries);
-            let shown: Vec<&Entry> = entries.iter().filter(|e| all || e.state != "green").collect();
+            mark_landed(v, &slug, &mut entries);
+            let shown: Vec<&Entry> = entries.iter().filter(|e| all || (e.state != "green" && !e.landed)).collect();
             let mut data = json!({"entries": shown});
             if !parked.is_empty() {
                 data["parked"] = json!(parked);
@@ -853,6 +862,7 @@ pub fn run(v: &Vault, project: Option<&str>, req: Req) -> Result<Outcome> {
                     piece: piece.clone(),
                     extra: Map::new(),
                     live: None,
+                    landed: false,
                 };
                 let mut said = String::new();
                 let mut at = entries.len();
@@ -1237,6 +1247,33 @@ fn read_entries(v: &Vault, slug: &str, by: &str, req_by: Option<String>, force: 
 }
 
 /// Asks gh once for the runs of entries that look stale, so one whose run is still going is not marked stale.
+const LANDED_AFTER_HOURS: i64 = 24;
+
+/// Marks open entries untouched for a day whose sha the gate branch already holds, in a checkout of the project on this
+/// machine: their work reached the branch, by their push or another merge, and only an unread run keeps them open.
+fn mark_landed(v: &Vault, slug: &str, entries: &mut [Entry]) {
+    let old = |e: &Entry| matches!(e.state.as_str(), "built" | "approved" | "verified" | "pushed") && now() - e.at >= Duration::hours(LANDED_AFTER_HOURS);
+    if !entries.iter().any(old) {
+        return;
+    }
+    let Some(branch) = ci::load(v, slug).ok().flatten().map(|c| c.branch).filter(|b| !b.is_empty()) else { return };
+    let Some(dir) = v.load_project(slug).ok().flatten().and_then(|p| p.paths.iter().map(PathBuf::from).find(|d| d.join(".git").exists())) else { return };
+    let refs = [format!("origin/{branch}"), branch];
+    for e in entries.iter_mut().filter(|e| old(e)) {
+        e.landed = refs.iter().any(|r| crate::git::is_ancestor(&dir, &e.sha, r, GIT_LIMIT));
+    }
+}
+
+fn landed_line(entries: &[&Entry], all: bool) -> String {
+    let shas: Vec<&str> = entries.iter().filter(|e| e.landed).map(|e| e.short()).collect();
+    if shas.is_empty() {
+        return String::new();
+    }
+    let (n, them) = (shas.len(), shas.join(", "));
+    let shown = if all { "marked on branch above" } else { "hidden, `crumb land list --all` shows them" };
+    format!("{n} on the gate branch for a day or more ({them}), {shown}, `crumb land drop <sha>` clears each\n")
+}
+
 fn ask_live(v: &Vault, slug: &str, entries: &mut [Entry]) {
     if !entries.iter().any(Entry::late) {
         return;
@@ -1602,7 +1639,8 @@ fn land_left(v: &Vault, gone: &Entry, all: &[Entry], by: Option<String>) -> (Str
 pub fn digest_lines(v: &Vault, project: Option<&str>) -> Option<String> {
     let mut entries = read(v, project?).ok()?;
     ask_live(v, project?, &mut entries);
-    let open: Vec<&Entry> = entries.iter().filter(|e| e.is_open() || e.state == "red").collect();
+    mark_landed(v, project?, &mut entries);
+    let open: Vec<&Entry> = entries.iter().filter(|e| (e.is_open() || e.state == "red") && !e.landed).collect();
     if open.is_empty() {
         return None;
     }
