@@ -10,6 +10,11 @@ const A: &str = "aaaa1111-1111-2222-3333-444444444444";
 const B: &str = "bbbb2222-1111-2222-3333-444444444444";
 const DIR: &str = "D:/fxt-c4";
 
+/// The tests spell paths the Windows way, on unix the D: drive stands for the root.
+fn here(s: &str) -> String {
+    if cfg!(windows) { s.to_string() } else { s.replace("D:/", "/").replace("D:\\", "\\") }
+}
+
 struct Env {
     _d: tempfile::TempDir,
     v: Vault,
@@ -40,7 +45,7 @@ fn end_session(e: &Env, n: u32) {
 
 fn base(e: &Env, session: Option<&str>, machine: &str, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_crumb"));
-    c.args(args)
+    c.args(args.iter().map(|a| here(a)))
         .current_dir(&e.v.root)
         .env("BREADCRUMB_HOME", &e.v.root)
         .env("BREADCRUMB_CLAUDE_DIR", &e.claude)
@@ -75,7 +80,7 @@ fn feed(mut c: Command, input: &str) -> String {
 }
 
 fn hook_input(session: &str, command: &str) -> String {
-    json!({"session_id": session, "transcript_path": "x", "cwd": ".", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command, "description": "d"}}).to_string()
+    json!({"session_id": session, "transcript_path": "x", "cwd": ".", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": here(command), "description": "d"}}).to_string()
 }
 
 /// What the hook prints when session `who` runs `command`, the deny reason or None.
@@ -143,7 +148,7 @@ fn the_build_dir_in_the_environment_only_binds_what_can_read_it() {
     lease_a(&e);
     let run = |cmd: &str| {
         let mut c = base(&e, None, "here", &[]);
-        c.env("CARGO_TARGET_DIR", DIR);
+        c.env("CARGO_TARGET_DIR", here(DIR));
         feed(c, &hook_input(B, cmd))
     };
     for free in ["git status", "ls src", "git log --oneline -3", "BREADCRUMB_LEASE_OK=1 cargo build"] {
@@ -256,7 +261,6 @@ fn the_hook_reads_every_spelling_of_the_path() {
         r"CARGO_TARGET_DIR=D:\fxt-c4 cargo build",
         r"cargo build --target-dir D:\\fxt-c4\\x",
         "cargo build --target-dir=\"D:/fxt-c4/\"",
-        "cd /d/fxt-c4 && cargo build",
         "bash -c \"cargo build --target-dir D:/fxt-c4\"",
         "git status; ls D:/fxt-c4",
     ];
@@ -266,7 +270,7 @@ fn the_hook_reads_every_spelling_of_the_path() {
         assert_eq!(bash(&e, A, c), None, "{c}");
     }
     #[cfg(windows)]
-    assert!(bash(&e, B, "ls d:/FXT-C4").is_some());
+    assert!(bash(&e, B, "ls d:/FXT-C4").is_some() && bash(&e, B, "cd /d/fxt-c4 && cargo build").is_some());
     let allowed = [
         "cargo build",
         "ls D:/fxt-c4-old",
@@ -303,7 +307,7 @@ fn the_environment_counts_too() {
     lease_a(&e);
     let run = |dir: &str, cmd: &str| {
         let mut c = base(&e, None, "here", &[]);
-        c.env("CARGO_TARGET_DIR", dir);
+        c.env("CARGO_TARGET_DIR", here(dir));
         feed(c, &hook_input(B, cmd))
     };
     assert!(run("D:/fxt-c4/sub", "cargo build").contains("deny"));
