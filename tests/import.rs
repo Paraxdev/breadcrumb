@@ -199,14 +199,14 @@ fn a_project_map_never_binds_a_directory_another_project_holds() {
     let (d, v) = common::vault();
     let dir = d.path().join("apps").join("webapp");
     fs::create_dir_all(&dir).unwrap();
-    breadcrumb::ops::project_link(&v, "first", &dir, None).unwrap();
+    let held = breadcrumb::ops::project_link(&v, "first", &dir, None).unwrap().project.paths;
     let claude = claude_with_memory_for(d.path(), &dir);
     let dname = fs::read_dir(claude.join("projects")).unwrap().next().unwrap().unwrap().file_name().to_string_lossy().to_string();
     let map = importer::parse_project_map(&[format!("{dname}=second")]).unwrap();
     let rep = importer::import_claude(&v, &ClaudeOpts { claude_dir: claude.clone(), dry_run: false, project_map: map }).unwrap();
     assert_eq!(rep.counts()["second"].created, 1);
     assert!(v.load_project("second").unwrap().unwrap().paths.is_empty(), "the path stays with its holder");
-    assert_eq!(v.load_project("first").unwrap().unwrap().paths.len(), 1);
+    assert_eq!(v.load_project("first").unwrap().unwrap().paths, held);
     assert_eq!(rep.paths_held.len(), 1);
     let table = rep.table();
     assert!(table.contains("stays bound to project first, not second, `breadcrumb project link second --path ") && table.contains("--move` moves it"), "{table}");
