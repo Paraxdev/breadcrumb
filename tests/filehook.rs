@@ -117,10 +117,12 @@ fn crumb(v: &Vault, args: &[&str]) -> String {
 fn adding_a_project_gotcha_or_decision_without_a_path_glob_hints_and_still_saves() {
     let (_d, v, _root) = setup();
     for kind in ["gotcha", "decision"] {
-        let out = crumb(&v, &["add", "-k", kind, "-t", "Cache dir is hashed into ids", "-p", "app"]);
+        let out = crumb(&v, &["add", "-k", kind, "-t", "Cache dir is hashed into ids", "-p", "app", "--body", "see src/cache.rs:40"]);
         assert!(out.starts_with("added "), "{out}");
         assert!(out.contains(&format!("no path glob, so `brief` and the file hook cannot find this {kind}")), "{out}");
     }
+    let no_files = crumb(&v, &["add", "-k", "decision", "-t", "Answers stay terse", "-p", "app", "--body", "behaviour, and/or tone"]);
+    assert!(no_files.starts_with("added ") && !no_files.contains("no path glob"), "{no_files}");
 
     let with_glob = crumb(&v, &["add", "-k", "gotcha", "-t", "Scoped gotcha", "-p", "app", "--path-glob", "src/**"]);
     assert!(!with_glob.contains("no path glob"), "{with_glob}");
@@ -135,7 +137,7 @@ fn the_mcp_add_result_carries_the_path_glob_hint() {
     let (d, v, _root) = setup();
     let srv = breadcrumb::mcp::Server { vault_root: v.root.clone(), cwd: d.path().to_path_buf() };
     let add = |args: Value| srv.call_tool("add", args.as_object().unwrap()).unwrap();
-    let out = add(json!({"title": "Loader deadlocks", "kind": "gotcha", "project": "app"}));
+    let out = add(json!({"title": "Loader deadlocks in loader.rs", "kind": "gotcha", "project": "app"}));
     assert!(out.starts_with("saved ") && out.contains("\nno path glob, so `brief` and the file hook cannot find this gotcha"), "{out}");
     let out = add(json!({"title": "Loader deadlocks twice", "kind": "gotcha", "project": "app", "paths": ["src/**"]}));
     assert!(!out.contains("no path glob"), "{out}");

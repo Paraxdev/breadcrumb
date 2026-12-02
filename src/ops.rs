@@ -674,9 +674,35 @@ pub fn pref_hint(n: &Note, xs: &[Similar]) -> Option<String> {
     Some(items.join("\n"))
 }
 
-/// A project gotcha or decision with no path glob, which `brief` and the file hook can only find by glob.
+const FILE_EXTS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "md", "toml", "json", "jsonl", "yaml", "yml", "c", "h", "cpp", "hpp", "cc", "go", "java", "kt", "cs", "rb", "sh", "ps1",
+    "html", "css", "scss", "sql", "lock", "txt", "xml", "svg", "vue", "svelte", "swift", "lua", "wgsl", "glsl", "hlsl", "proto", "gd", "ini", "cfg", "csv", "bat", "cmake",
+];
+
+/// A word that names a file or directory, like `src/a.rs:12`, `Cargo.toml` or `web/ui/`, not `and/or` or `e.g.`.
+fn names_file(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| "`'\"()[]{}<>,;!?".contains(c)).trim_end_matches(['.', ':']);
+    let w = match w.split_once(':') {
+        Some((f, _)) if f.len() > 1 => f,
+        _ => w,
+    };
+    if w.is_empty() || w.contains("://") {
+        return false;
+    }
+    let file = w.rsplit(['/', '\\']).next().unwrap_or(w);
+    let known_ext = file.rsplit_once('.').is_some_and(|(base, ext)| !base.is_empty() && FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str()));
+    let segs = w.split(['/', '\\']).filter(|s| !s.is_empty()).count();
+    known_ext || (segs >= 2 && (w.ends_with('/') || w.contains('*') || segs >= 3))
+}
+
+/// Whether a note's title or body names a file, so a path glob could find it.
+pub fn names_files(n: &Note) -> bool {
+    n.title.split_whitespace().chain(n.body.split_whitespace()).any(names_file)
+}
+
+/// A project gotcha or decision with no path glob whose text names files, which `brief` and the file hook can only find by glob.
 pub fn paths_hint(n: &Note) -> Option<String> {
-    let unreachable = matches!(n.kind.as_str(), "gotcha" | "decision") && n.project.is_some() && n.path_globs().is_empty();
+    let unreachable = matches!(n.kind.as_str(), "gotcha" | "decision") && n.project.is_some() && n.path_globs().is_empty() && names_files(n);
     unreachable.then(|| format!("no path glob, so `brief` and the file hook cannot find this {} when its files are edited, `breadcrumb update {} --path-glob 'src/x/**'` adds one", n.kind, n.id))
 }
 
@@ -1503,4 +1529,17 @@ pub fn define_kind(v: &Vault, def: KindDef, replace: bool, remove_fields: &[Stri
     let p = v.write_kind(&k)?;
     v.commit(&[p], &format!("breadcrumb: {} kind {}", if created { "define" } else { "update" }, k.name))?;
     Ok((k, created))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_file_takes_paths_and_files_not_prose() {
+        for w in ["src/a.rs:12", "`Cargo.toml`", "(web/ui/)", "C:/dev/app/x.py", "scripts/check-repo-hygiene.sh,", "src/x/**", "a/b/c"] {
+            assert!(super::names_file(w), "{w}");
+        }
+        for w in ["and/or", "e.g.", "i.e.", "v0.2.0", "https://x.io/a.rs", "n.path_globs()", "fillet/chamfer", "3.5"] {
+            assert!(!super::names_file(w), "{w}");
+        }
+    }
 }
