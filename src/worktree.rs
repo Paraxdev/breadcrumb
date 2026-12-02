@@ -449,7 +449,7 @@ pub fn entries(v: &Vault, l: &Layout, stale_days: u64) -> Result<Vec<Entry>> {
                 State::Merged
             } else if tip.is_some_and(|t| t.pushed) {
                 State::Pushed
-            } else if tip.is_some_and(|t| now().timestamp() - t.time > stale_days as i64 * 86400) {
+            } else if tip.is_some_and(|t| now().timestamp() - t.time >= stale_days as i64 * 86400) {
                 State::Stale
             } else {
                 State::Unmerged
