@@ -127,7 +127,7 @@ fn a_new_preference_names_the_ones_it_may_contradict() {
     let hint = ops::pref_hint(&n, &ops::pref_overlap(&v, &n, &[])).unwrap();
     assert!(hint.starts_with(&format!("may contradict {} \"feedback-no-ipa-unless-asked\" (shares ", ipa.id)), "{hint}");
     assert!(hint.contains(&format!("`breadcrumb update {} --supersedes {}`", n.id, ipa.id)), "{hint}");
-    assert!(ops::pref_overlap(&v, &n, &[ipa.id.clone()]).is_empty(), "a note `similar` named already is not named twice");
+    assert!(ops::pref_overlap(&v, &n, std::slice::from_ref(&ipa.id)).is_empty(), "a note `similar` named already is not named twice");
 
     let note = ops::add(&v, AddReq { title: "APK and IPA build notes".into(), kind: Some("note".into()), project: Some("app".into()), body: Some("Build the APK, then the IPA.".into()), ..Default::default() }).unwrap();
     assert!(ops::pref_overlap(&v, &note, &[]).is_empty(), "only preferences are checked");

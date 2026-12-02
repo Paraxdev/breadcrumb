@@ -96,7 +96,7 @@ fn truthy(n: &Note) -> Option<bool> {
 }
 
 pub fn shareable(n: &Note, kinds: &[String]) -> bool {
-    truthy(n).unwrap_or_else(|| kinds.iter().any(|k| *k == n.kind))
+    truthy(n).unwrap_or_else(|| kinds.contains(&n.kind))
 }
 
 /// Shapes of credentials that must never reach a shared repo, the vault rule is no secrets but a repo is public reach.
@@ -130,7 +130,9 @@ fn canon(n: &Note, slug: &str) -> String {
     c.to_markdown()
 }
 
-fn repo_notes(repo: &Path) -> (HashMap<String, (PathBuf, Note)>, Vec<(String, String)>) {
+type RepoNotes = (HashMap<String, (PathBuf, Note)>, Vec<(String, String)>);
+
+fn repo_notes(repo: &Path) -> RepoNotes {
     let mut out = HashMap::new();
     let mut bad = vec![];
     let dir = repo.join(DIR).join(NOTES);
