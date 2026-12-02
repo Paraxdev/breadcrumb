@@ -233,3 +233,23 @@ fn refs_are_set_by_update_and_move_searchable_and_filterable() {
     let hits = ops::search(&v, "wf_77", &Scope::All, &ops::Filter::default()).unwrap();
     assert_eq!(hits.hits.first().map(|h| h.note.id.clone()), Some(f.id.clone()));
 }
+
+#[test]
+fn board_kind_filter_reads_lists_and_plurals_and_explains_empty() {
+    let (_d, v) = common::vault();
+    let bug = common::add(&v, "a bug", "bug", None, &[]);
+    let feat = common::add(&v, "a feature", "feature", None, &[]);
+    let ids = |f: &BoardFilter| -> Vec<String> { backlog::board(&v, &Scope::Global, f).unwrap().into_iter().flat_map(|c| c.items).map(|i| i.id).collect() };
+    let kind = |k: &str| BoardFilter { kind: Some(k.into()), ..Default::default() };
+    assert_eq!(ids(&kind("bugs")), vec![bug.id.clone()]);
+    let mut both = ids(&kind("bug,feature"));
+    both.sort();
+    let mut want = vec![bug.id.clone(), feat.id.clone()];
+    want.sort();
+    assert_eq!(both, want);
+    let f = kind("note");
+    let cols = backlog::board(&v, &Scope::Global, &f).unwrap();
+    let why = backlog::filtered_empty(&v, &Scope::Global, &f, &cols).unwrap().unwrap();
+    assert!(why.contains("No items match kind note, the board has 2"), "{why}");
+    assert!(backlog::filtered_empty(&v, &Scope::Global, &kind("bug"), &backlog::board(&v, &Scope::Global, &kind("bug")).unwrap()).unwrap().is_none());
+}

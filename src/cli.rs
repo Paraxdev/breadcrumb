@@ -2040,7 +2040,9 @@ pub fn run(cli: Cli) -> Result<i32> {
             let sc = ops::resolve_scope(&v, &scope.sel(), &cwd)?;
             let states = states.iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).map(|s| if s == backlog::BUILDING || s == backlog::WAITING { Ok(s) } else { backlog::check_state(&s).map_err(|e| anyhow::anyhow!("{e}, {} or {}", backlog::BUILDING, backlog::WAITING)) }).collect::<Result<Vec<_>>>()?;
             let include_closed = include_closed || states.iter().any(|s| backlog::is_closed(s));
-            let mut cols = backlog::board(&v, &sc, &BoardFilter { kind, assignee, include_closed })?;
+            let f = BoardFilter { kind, assignee, include_closed };
+            let mut cols = backlog::board(&v, &sc, &f)?;
+            let unmatched = backlog::filtered_empty(&v, &sc, &f, &cols)?;
             let shown = |c: &backlog::Column| states.contains(&c.state);
             let elsewhere: Vec<String> = cols.iter().filter(|c| !shown(c)).filter_map(|c| Some(c.items.iter().filter(|i| states.contains(&i.state)).count()).filter(|k| *k > 0).map(|k| format!("{} ({k})", c.state))).collect();
             if !states.is_empty() {
@@ -2058,6 +2060,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                     format!("its {named} items sit in the {} column{}, add {} to --state", elsewhere.join(" and "), if elsewhere.len() == 1 { "" } else { "s" }, cols.join(","))
                 };
                 format!("# Board: {}\n\nNo items in {named}, {tail}\n", sc.label())
+            } else if let Some(why) = unmatched {
+                format!("# Board: {}
+
+{why}", sc.label())
             } else {
                 backlog::board_text(&cols, &sc.label())
             };
