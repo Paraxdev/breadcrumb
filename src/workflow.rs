@@ -381,11 +381,14 @@ pub struct InstallReport {
     pub unchanged: Vec<String>,
     /// Local copies that differ from the vault and were left alone (without force).
     pub differ: Vec<String>,
+    /// What makes git ignore the scripts in the target repo, which keeps them out of its commits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_by: Option<String>,
 }
 
 pub fn install(v: &Vault, slug: &str, dir: &Path, force: bool) -> Result<InstallReport> {
     let local_dir = dir.join(LOCAL_DIR);
-    let mut rep = InstallReport { dir: path_str(&local_dir), ..Default::default() };
+    let mut rep = InstallReport { dir: path_str(&local_dir), ignored_by: crate::git::ignored_by(dir, &format!("{LOCAL_DIR}/probe.js")), ..Default::default() };
     for w in list(v, &Scope::Project { slug: slug.to_string(), with_global: false }) {
         let content = read_text(&w.path)?;
         let dest = local_dir.join(format!("{}.js", w.name));
@@ -414,6 +417,9 @@ pub fn install_text(r: &InstallReport) -> String {
     }
     for n in &r.differ {
         let _ = writeln!(out, "  differs    {n} (local copy kept, use --force to overwrite)");
+    }
+    if let Some(by) = &r.ignored_by {
+        let _ = writeln!(out, "note: git ignores them here ({by}), keep them out of the repo's commits (no `git add -f`), the vault carries them to other PCs");
     }
     out
 }
