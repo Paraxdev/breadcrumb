@@ -131,9 +131,10 @@ fn file_touch_injects_matching_notes_once_per_session() {
     add_scoped(&v, "Other area", "gotcha", Some("demo"), &["docs/**"]);
 
     let file = proj.join("src").join("engine").join("loop.cpp");
-    let win_style = file.to_string_lossy().replace('/', "\\").to_uppercase();
-    let line = touch(&v, &proj, &win_style, None).expect("matching notes");
-    assert!(line.starts_with("breadcrumb notes for SRC/ENGINE/LOOP.CPP: "), "{line}");
+    // Windows paths ignore case and take either slash, a unix path is only itself.
+    let (spelled, shown) = if cfg!(windows) { (file.to_string_lossy().replace('/', "\\").to_uppercase(), "SRC/ENGINE/LOOP.CPP") } else { (file.to_string_lossy().to_string(), "src/engine/loop.cpp") };
+    let line = touch(&v, &proj, &spelled, None).expect("matching notes");
+    assert!(line.starts_with(&format!("breadcrumb notes for {shown}: ")), "{line}");
     let gi = line.find(&gotcha.id).unwrap();
     let pi = line.find(&plain.id).unwrap();
     assert!(gi < pi, "gotchas come first: {line}");
