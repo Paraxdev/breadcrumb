@@ -440,6 +440,25 @@ fn a_put_in_a_linked_worktree_checks_the_files_its_branch_adds() {
         let text = crumb(&wt.join("src"), &["map", "put", area, "--line", "src/new.rs:1 fresh_one, added on the branch", "--line", "tools/harness the harness"]);
         assert!(!text.contains("not found") && text.contains("taken as a directory"), "{area}: {text}");
         assert!(crumb(&wt, &["map", "get", area]).contains("all fresh"), "{area}");
-        assert!(crumb(&root, &["map", "get", area]).contains("2 stale"), "{area}: the main checkout lacks the branch's files");
+        let main = crumb(&root, &["map", "get", area]);
+        assert!(main.contains("2 not in this checkout yet (") && !main.contains("stale ("), "{area}: the main checkout lacks the branch's files: {main}");
+        assert!(main.contains("[not here yet] src/new.rs:1 fresh_one"), "{main}");
     }
+}
+
+#[test]
+fn a_put_from_the_main_checkout_says_where_a_file_it_lacks_lives() {
+    let (_vd, v, rd, root) = setup(&[("src/a.rs", "fn alpha() {}
+")]);
+    common::git(&root, &["add", "."]);
+    common::git(&root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "first"]);
+    let wt = rd.path().join("app-wt").join("lane");
+    common::git(&root, &["worktree", "add", "-q", &wt.to_string_lossy(), "-b", "lane"]);
+    write(&wt, "src/new.rs", "fn fresh_one() {}
+");
+    let r = put(&v, &root, "lane", &["src/new.rs:1 fresh_one, added on the branch", "src/none.rs:1 nothing, nowhere"]);
+    let text = r.text();
+    let line = text.lines().find(|l| l.starts_with("src/new.rs:1 ")).unwrap_or_default();
+    assert!(line.starts_with("src/new.rs:1 not in this checkout yet, it is in the worktree ") && line.ends_with("lane"), "{text}");
+    assert!(text.contains("src/none.rs:1 file not found"), "{text}");
 }
