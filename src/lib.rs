@@ -42,3 +42,4 @@ pub mod usage;
 pub mod util;
 pub mod vault;
 pub mod workflow;
+pub mod worktree;
