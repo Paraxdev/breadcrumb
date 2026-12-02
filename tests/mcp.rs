@@ -62,10 +62,10 @@ fn handshake_list_add_search() {
     names.sort();
     assert_eq!(
         names,
-        ["add", "append", "backlog", "claim", "context", "delete", "doctor", "get", "kinds", "land", "link", "list", "map", "merge", "move", "next", "project", "question", "search", "sync", "update", "workflow"]
+        ["add", "append", "backlog", "claim", "context", "delete", "doctor", "get", "kinds", "land", "link", "list", "map", "merge", "move", "next", "project", "question", "search", "sync", "update", "workflow", "worktree"]
     );
     let size = serde_json::to_string(&out[1]["result"]).unwrap().len();
-    assert!(size < 9560, "tools/list is {size} chars");
+    assert!(size < 9830, "tools/list is {size} chars");
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
         assert!(t["inputSchema"]["properties"].is_object(), "{}", t["name"]);

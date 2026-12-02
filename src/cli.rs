@@ -765,6 +765,9 @@ pub enum Cmd {
     /// Back up and restore Claude Code workflow scripts (.claude/workflows)
     #[command(subcommand)]
     Workflow(WorkflowCmd),
+    /// Git worktrees with a warm build dir leased from a pool, tracked per project, gc once merged
+    #[command(subcommand, alias = "wt")]
+    Worktree(WorktreeCmd),
     /// Code maps of a project's areas, lines of `file:line symbol, what it does` checked against the working tree
     #[command(subcommand)]
     Map(MapCmd),
@@ -1116,6 +1119,70 @@ pub enum MapCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum WorktreeCmd {
+    /// Make a worktree and branch under the worktree root and lease a warm build dir, printing its CARGO_TARGET_DIR
+    New {
+        /// Worktree folder name under the worktree root
+        name: String,
+        /// Branch to start from (default: the worktree_base setting, else the main checkout's branch)
+        #[arg(long)]
+        base: Option<String>,
+        /// Branch name (default: the worktree name), an existing branch is checked out
+        #[arg(long)]
+        branch: Option<String>,
+        /// Backlog item the work is for
+        #[arg(long)]
+        item: Option<String>,
+        /// A fresh build dir <build_root><name> instead of a pool slot
+        #[arg(long)]
+        fresh: bool,
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+    },
+    /// Print a worktree's CARGO_TARGET_DIR, as the bare path or a line for sh, ps or cmd
+    Env {
+        /// Worktree name or path
+        name: String,
+        /// sh, ps or cmd (default: the bare path)
+        #[arg(long)]
+        shell: Option<String>,
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+    },
+    /// Free a worktree's build slot, the dir stays warm for the next worktree
+    Release {
+        /// Worktree name or path
+        name: String,
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+    },
+    /// The project's worktrees with their state: merged, unmerged, pushed, stale, new or missing
+    List {
+        /// Days without a commit before a branch is stale
+        #[arg(long, default_value_t = crate::worktree::STALE_DAYS)]
+        stale: u64,
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+    },
+    /// Worktrees whose branch is merged into the base, with their build dirs and sizes, a dry run without --yes
+    Gc {
+        /// Only those whose last commit is at least this many days old
+        #[arg(long)]
+        older: Option<u64>,
+        /// Remove them: git worktree remove (a dirty one is refused), git branch -d, slot released, fresh build dir deleted
+        #[arg(long)]
+        yes: bool,
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
     /// Copy scripts into the vault and record a workflow note for each
     Save {
@@ -1149,6 +1216,21 @@ pub enum WorkflowCmd {
         /// Project directory (default: the project containing the cwd, else its first recorded path)
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
+    },
+    /// Two-way sync of stored workflows with the local .claude/workflows, the side changed since the last sync wins
+    Sync {
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+        /// Project directory (default: the project containing the cwd, else its first recorded path)
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+        /// Settle conflicts (changed on both sides) by copying the newer side
+        #[arg(long)]
+        force: bool,
+        /// Commit the local files it changed in the project repo (only those paths, never pushes)
+        #[arg(long)]
+        commit: bool,
     },
     /// Stored workflows of the current project and global
     List {
@@ -2396,6 +2478,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             out.emit(format!("promoted {}", backlog::item_summary(&n)), n.to_json());
         }
         Cmd::Workflow(wc) => return workflow_cmd(&out, &open()?, wc, &cwd),
+        Cmd::Worktree(wc) => worktree_cmd(&out, &open()?, wc, &cwd)?,
         Cmd::Map(mc) => map_cmd(&out, &open()?, mc, &cwd)?,
         Cmd::Brief { targets, project, repo, budget } => brief_cmd(&out, &open()?, &targets, project.as_deref(), repo.as_deref(), budget, &cwd)?,
         Cmd::Serve { port, open: open_browser, remote, allow_host } => {
@@ -2882,6 +2965,15 @@ fn workflow_cmd(out: &Out, v: &Vault, wc: WorkflowCmd, cwd: &Path) -> Result<i32
             let st = workflow::status(v, &slug, &dir)?;
             out.emit(workflow::status_text(&dir, &st), json!({"project": slug, "dir": path_str(&dir), "workflows": st}));
         }
+        WorkflowCmd::Sync { project, to, force, commit } => {
+            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
+            let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
+            let r = workflow::sync(v, &slug, &dir, force, commit, cwd)?;
+            out.emit(workflow::sync_text(&r), json!({"project": slug, "report": r}));
+            if !r.conflicts().is_empty() {
+                return Ok(1);
+            }
+        }
         WorkflowCmd::List { project, all } => {
             let sc = ops::resolve_scope(v, &ScopeArgs { project, global: false, all }.sel(), cwd)?;
             let ws = workflow::list(v, &sc);
@@ -2889,6 +2981,39 @@ fn workflow_cmd(out: &Out, v: &Vault, wc: WorkflowCmd, cwd: &Path) -> Result<i32
         }
     }
     Ok(0)
+}
+
+fn worktree_cmd(out: &Out, v: &Vault, wc: WorktreeCmd, cwd: &Path) -> Result<()> {
+    use crate::worktree as wt;
+    let lay = |p: Option<String>| -> Result<wt::Layout> { wt::layout(v, &workflow::resolve_project(v, p.as_deref(), cwd)?, cwd) };
+    match wc {
+        WorktreeCmd::New { name, base, branch, item, fresh, project } => {
+            let l = lay(project)?;
+            let m = wt::new(v, &l, wt::NewReq { name: &name, base: base.as_deref(), branch: branch.as_deref(), item: item.as_deref(), fresh })?;
+            out.emit(wt::new_text(&m, &l), json!(m));
+        }
+        WorktreeCmd::Env { name, shell, project } => {
+            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
+            let r = wt::find(v, &slug, &name)?;
+            out.emit(wt::env_text(&r, shell.as_deref())?, json!({"name": r.name, "CARGO_TARGET_DIR": r.build_dir}));
+        }
+        WorktreeCmd::Release { name, project } => {
+            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
+            let d = wt::release(v, &slug, &name)?;
+            out.emit(format!("released {d} from {name}, the dir stays for the next worktree"), json!({"name": name, "released": d}));
+        }
+        WorktreeCmd::List { stale, project } => {
+            let l = lay(project)?;
+            let es = wt::entries(v, &l, stale)?;
+            out.emit(wt::list_text(&es, &l), json!({"project": l.project, "base": l.base, "worktrees": es}));
+        }
+        WorktreeCmd::Gc { older, yes, project } => {
+            let l = lay(project)?;
+            let g = wt::gc(v, &l, older, yes)?;
+            out.emit(wt::gc_text(&g, &l), json!(g));
+        }
+    }
+    Ok(())
 }
 
 fn kind_cmd(out: &Out, v: &Vault, kc: KindCmd) -> Result<()> {
