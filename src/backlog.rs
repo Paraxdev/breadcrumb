@@ -279,6 +279,20 @@ fn is_build_ref(r: &str) -> bool {
     r.starts_with("branch:") || r.starts_with("run:")
 }
 
+/// In progress with no owner, or a lapsed claim, and no write for a day: `next` offers it back.
+pub fn abandoned(n: &Note) -> bool {
+    is_item(n) && state(n) == "in-progress" && quiet_for_a_day(n) && (assignee(n).is_none() || claim_lapsed(n))
+}
+
+/// The doctor line for an abandoned item.
+pub fn abandoned_text(n: &Note) -> Option<String> {
+    abandoned(n).then(|| {
+        let age = crate::util::short_age(&last_activity(n));
+        let who = assignee(n).map_or("no owner".to_string(), |a| format!("a lapsed claim by {a}"));
+        format!("in progress with {who} and no write for {age}, `breadcrumb claim {id}` takes it or `breadcrumb move {id} queued` returns it", id = n.id)
+    })
+}
+
 /// The ref showing work runs for a queued item. Leads start lanes with workflows, so the stored state stays queued.
 /// A ref has no time of its own, so a lapsed claim ends it, or a lost lane would hide its item from `next` forever.
 pub fn being_built(n: &Note) -> Option<String> {
@@ -579,6 +593,8 @@ pub struct BoardItem {
     pub claimed: Option<String>,
     /// A session claim on an open item with no write for a day.
     pub claim_stale: bool,
+    /// In progress, unowned or with a lapsed claim, quiet for a day.
+    pub abandoned: bool,
     pub project: Option<String>,
     pub parent: Option<String>,
     pub blocked: bool,
@@ -607,6 +623,7 @@ impl BoardItem {
             building: being_built(n),
             claimed: str_field(n, CLAIMED_KEY),
             claim_stale: assignee(n).is_some() && claimed_at(n).is_some() && !is_closed(&state(n)) && claim_stale(n),
+            abandoned: abandoned(n),
             project: n.project.clone(),
             parent: tree_parent(n),
             blocked: idx.is_blocked(n),
@@ -656,6 +673,8 @@ impl BoardItem {
     fn work_mark(&self) -> String {
         match (&self.building, self.state.as_str(), &self.holder) {
             (Some(b), ..) => format!(" [being built {b} {}]", self.age),
+            (None, _, None) if self.abandoned => format!(" (no owner, quiet {}, next offers it)", self.age),
+            (None, _, Some(_)) if self.abandoned => format!(" {} (next offers it)", self.age),
             (None, "in-progress", Some(_)) => format!(" {}", self.age),
             (None, "in-progress", None) => format!(" (no owner) {}", self.age),
             _ => String::new(),
@@ -890,7 +909,7 @@ pub fn next_notice(v: &Vault, scope: &Scope, assignee_filter: Option<&str>, clai
     let mut cands: Vec<&Note> = all
         .iter()
         .filter(|n| ids.contains(n.id.as_str()) && !crate::question::locked(n))
-        .filter(|n| crate::question::answered_unseen(n) && state(n) != "rejected" || state(n) == "queued" && !idx.is_blocked(n))
+        .filter(|n| crate::question::answered_unseen(n) && state(n) != "rejected" || (state(n) == "queued" || abandoned(n)) && !idx.is_blocked(n))
         .filter(|n| match (assignee_filter, assignee(n)) {
             (Some(want), Some(_)) => is_holder(n, want),
             _ => true,
