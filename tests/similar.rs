@@ -111,3 +111,39 @@ fn similar_leaves_out_a_phrase_many_titles_share_and_the_hint_names_the_shared_w
     let hint = ops::similar_hint(&ops::similar(&v, &n)).unwrap();
     assert!(hint.contains(&format!("{} \"Shared cargo target dir links a stale crate\" (shares cargo, target, dir, stale, crate)", first.id)), "{hint}");
 }
+
+fn pref(v: &breadcrumb::vault::Vault, title: &str, body: &str, tags: &[&str]) -> breadcrumb::note::Note {
+    ops::add(v, AddReq { title: title.into(), kind: Some("feedback".into()), project: Some("app".into()), body: Some(body.into()), tags: tags.iter().map(|t| t.to_string()).collect(), ..Default::default() }).unwrap()
+}
+
+#[test]
+fn a_new_preference_names_the_ones_it_may_contradict() {
+    let (_d, v) = common::vault();
+    let ipa = pref(&v, "feedback-no-ipa-unless-asked", "Test builds are APK only, build the IPA when Henning asks for it.", &["imported"]);
+    let short = pref(&v, "Replies stay short", "Answer in a few lines, no headings.", &[]);
+    let n = pref(&v, "Every client change ships on all platforms", "Each change builds the arm64 APK, the v7a APK and the iOS IPA together.", &["imported"]);
+    let hits: Vec<String> = ops::pref_overlap(&v, &n, &[]).into_iter().map(|x| x.note.id).collect();
+    assert_eq!(hits, vec![ipa.id.clone()], "shares apk, ipa and build, not the reply style");
+    let hint = ops::pref_hint(&n, &ops::pref_overlap(&v, &n, &[])).unwrap();
+    assert!(hint.starts_with(&format!("may contradict {} \"feedback-no-ipa-unless-asked\" (shares ", ipa.id)), "{hint}");
+    assert!(hint.contains(&format!("`breadcrumb update {} --supersedes {}`", n.id, ipa.id)), "{hint}");
+    assert!(ops::pref_overlap(&v, &n, &[ipa.id.clone()]).is_empty(), "a note `similar` named already is not named twice");
+
+    let note = ops::add(&v, AddReq { title: "APK and IPA build notes".into(), kind: Some("note".into()), project: Some("app".into()), body: Some("Build the APK, then the IPA.".into()), ..Default::default() }).unwrap();
+    assert!(ops::pref_overlap(&v, &note, &[]).is_empty(), "only preferences are checked");
+    let _ = short;
+}
+
+#[test]
+fn cli_add_of_a_preference_prints_the_possible_contradiction() {
+    let (_d, v) = common::vault();
+    let ipa = pref(&v, "No IPA unless asked", "Test builds are APK only, build the IPA when asked.", &[]);
+    let out = Command::new(env!("CARGO_BIN_EXE_crumb"))
+        .args(["add", "-k", "feedback", "-p", "app", "-t", "Ship every platform together", "--body", "Every change builds the APK and the IPA at once."])
+        .env("BREADCRUMB_HOME", &v.root)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(&format!("may contradict {}", ipa.id)), "{text}");
+}
