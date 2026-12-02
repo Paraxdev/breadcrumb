@@ -296,6 +296,22 @@ fn run_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> Option<V
     }
 }
 
+/// What makes git ignore `rel` in the checkout at `dir`, as `<file>:<line> <pattern>`. None when it is not ignored,
+/// `dir` is no checkout or git is missing.
+pub fn ignored_by(dir: &Path, rel: &str) -> Option<String> {
+    let out = run(dir, &["check-ignore", "-v", rel]).ok().filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let left = text.split('\t').next()?.trim();
+    // A Windows source starts with a drive colon, the line number is the first run of digits between colons.
+    let b = left.as_bytes();
+    let i = (0..b.len()).find(|&i| {
+        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        b[i] == b':' && digits > 0 && b.get(i + 1 + digits) == Some(&b':')
+    })?;
+    let (line, pattern) = left[i + 1..].split_once(':')?;
+    Some(format!("{}:{line} {pattern}", &left[..i]))
+}
+
 /// Whether `rev` holds commit `sha`, false when it does not, either is unknown or git takes longer than `limit`.
 pub fn is_ancestor(dir: &Path, sha: &str, rev: &str, limit: std::time::Duration) -> bool {
     run_within(dir, &["merge-base", "--is-ancestor", sha, rev], limit).is_some()

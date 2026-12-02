@@ -186,3 +186,19 @@ fn init_adds_the_workflow_kind_to_existing_vaults() {
     let (_, rep) = Vault::init(&v.root, None).unwrap();
     assert!(rep.created_files.is_empty());
 }
+
+#[test]
+fn install_into_a_repo_that_ignores_the_scripts_says_so() {
+    let (d, v, proj, file) = setup();
+    workflow::save(&v, &[file], None, false, &proj).unwrap();
+    let repo = d.path().join("ignoring-clone");
+    fs::create_dir_all(&repo).unwrap();
+    common::git(&repo, &["init", "-q"]);
+    let r = workflow::install(&v, "demo-app", &repo, false).unwrap();
+    assert!(r.ignored_by.is_none() && !workflow::install_text(&r).contains("git ignores"));
+
+    fs::write(repo.join(".gitignore"), "target/\n.claude/\n").unwrap();
+    let r = workflow::install(&v, "demo-app", &repo, false).unwrap();
+    assert_eq!(r.ignored_by.as_deref(), Some(".gitignore:2 .claude/"));
+    assert!(workflow::install_text(&r).contains("note: git ignores them here (.gitignore:2 .claude/), keep them out of the repo's commits"));
+}

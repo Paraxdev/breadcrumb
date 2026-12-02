@@ -15,7 +15,7 @@ A directory whose git remote another project already holds is refused the same w
 
 ## Workflows
 
-`breadcrumb workflow save .claude/workflows/*.js` keeps Claude Code workflow scripts in the vault, `breadcrumb workflow install` puts them back on another PC.
+`breadcrumb workflow save .claude/workflows/*.js` keeps Claude Code workflow scripts in the vault, `breadcrumb workflow install` puts them back on another PC. When the target repo's git ignores `.claude/workflows` (`git check-ignore`), install ends with `note: git ignores them here (.gitignore:86 .claude/), keep them out of the repo's commits`, the JSON report has it as `ignored_by`, since a repo that ignores them may also reject tracked ones in its own checks.
 
 ## Hooks
 
