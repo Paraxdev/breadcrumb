@@ -123,27 +123,54 @@ fn scope_suffix(n: &Note, project: Option<&str>) -> String {
     if n.project.as_deref() != project { format!(" ({})", n.scope_label()) } else { String::new() }
 }
 
-/// Decisions and preferences first, newest first within each group. Pins past `max` chars are named by id only.
+/// Decisions and preferences first, newest first within each group. Pins past `max` chars go on one overflow line,
+/// which takes a share of `max` for a few words of each.
 fn pins_section(notes: &[Note], project: Option<&str>, stale_days: u64, max: usize) -> String {
     let mut pins: Vec<&Note> = notes.iter().filter(|n| n.pinned && n.kind != HANDOFF).collect();
     if pins.is_empty() {
         return String::new();
     }
     pins.sort_by(|a, b| is_rule(b).cmp(&is_rule(a)).then(b.updated.cmp(&a.updated)).then(a.id.cmp(&b.id)));
+    let lines: Vec<String> = pins.iter().map(|n| format!("{} {}{} {}{}{}\n", n.id, n.kind, inferred_mark(n), summary(n), scope_suffix(n, project), crate::recall::stale_mark(n, stale_days))).collect();
+    let all = PINS_HEAD.chars().count() + lines.iter().map(|l| l.chars().count()).sum::<usize>();
+    let room = if all <= max { max } else { max.saturating_sub(OVERFLOW_CHARS.min(max / 4)) };
     let mut s = PINS_HEAD.to_string();
-    let mut rest: Vec<&str> = vec![];
-    for n in &pins {
-        let line = format!("{} {}{} {}{}{}\n", n.id, n.kind, inferred_mark(n), summary(n), scope_suffix(n, project), crate::recall::stale_mark(n, stale_days));
-        if rest.is_empty() && s.chars().count() + line.chars().count() <= max {
-            s.push_str(&line);
+    let mut rest: Vec<&Note> = vec![];
+    for (n, line) in pins.iter().zip(&lines) {
+        if rest.is_empty() && s.chars().count() + line.chars().count() <= room {
+            s.push_str(line);
         } else {
-            rest.push(&n.id);
+            rest.push(n);
         }
     }
     if !rest.is_empty() {
-        let _ = writeln!(s, "+{} more pinned: {}", rest.len(), rest.join(" "));
+        let ids: usize = rest.iter().map(|n| n.id.chars().count() + 1).sum();
+        let spare = max.saturating_sub(s.chars().count() + 20 + ids);
+        let _ = writeln!(s, "+{} more pinned: {}", rest.len(), overflow(&rest, spare));
     }
     s
+}
+
+const OVERFLOW_WORDS: usize = 4;
+const OVERFLOW_ENTRY: usize = 32;
+const OVERFLOW_CHARS: usize = 480;
+
+/// Pins past the budget as `id few words` while the words fit in `spare` chars, the rest by id alone.
+fn overflow(rest: &[&Note], spare: usize) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut used = 0;
+    for n in rest {
+        let sum = summary(n);
+        let words = truncate_chars(&sum.split_whitespace().take(OVERFLOW_WORDS).collect::<Vec<_>>().join(" "), OVERFLOW_ENTRY);
+        if used == usize::MAX || used + words.chars().count() + 3 > spare {
+            used = usize::MAX;
+            out.push(n.id.clone());
+        } else {
+            used += words.chars().count() + 3;
+            out.push(format!("{} ({words})", n.id));
+        }
+    }
+    out.join(" ")
 }
 
 /// Text lines without blank lines, headings as `Heading:`, cut to `max` chars at a sentence end where one is close.

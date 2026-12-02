@@ -422,3 +422,16 @@ fn the_board_more_line_counts_the_queued_items_the_board_never_lists() {
     let shown = tight.lines().filter(|l| l.contains(" Queued task ")).count();
     assert!(tight.contains(&format!("+{} more, breadcrumb backlog", 9 - shown)), "{tight}");
 }
+
+#[test]
+fn pins_past_the_budget_keep_a_few_words_each() {
+    let (_d, v) = common::vault();
+    for i in 0..40 {
+        let n = common::add(&v, &format!("Rule {i:02} keeps the build green, written out at length so pins overflow the budget soon"), "decision", Some("app"), &[]);
+        pin(&v, &n.id);
+    }
+    let ctx = ops::context(&v, Some("app"), 15).unwrap();
+    assert!(ctx.chars().count() <= digest::DIGEST_BUDGET, "{} chars", ctx.chars().count());
+    let over = ctx.lines().find(|l| l.contains(" more pinned: ")).expect("an overflow line");
+    assert!(over.contains(" (Rule ") && over.contains(" keeps the)"), "{over}");
+}
