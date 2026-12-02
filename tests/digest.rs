@@ -129,6 +129,9 @@ fn the_digest_fits_its_budget_with_every_pin_and_a_cut_handoff() {
         pin(&v, &n.id);
     }
     for i in 0..30 {
+        if i == 29 {
+            tick();
+        }
         common::add(&v, &format!("Fact {i}"), "note", Some("app"), &[]);
     }
     let body: String = (0..200).map(|i| format!("- step {i} of a long handoff that goes on\n")).collect();
