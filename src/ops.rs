@@ -464,13 +464,14 @@ pub(crate) fn add_held(v: &Vault, req: AddReq) -> Result<(Note, Option<String>)>
             note.links.push(Link { to, rel: l.rel });
         }
     }
-    // A new handoff replaces only its own track's, parallel sessions keep theirs. What it replaces stops being pinned.
+    // A new handoff replaces only its own track's, parallel sessions keep theirs, and the session's own one stays while it
+    // hands over open items the new one leaves out. What it replaces stops being pinned.
     let mut all = vec![];
     if note.kind == HANDOFF {
         all = v.load_notes();
         let lapsed = crate::lifecycle::Lapsed::of(&all);
         for p in crate::lifecycle::live_handoffs(&all, note.project.as_deref(), &lapsed) {
-            if crate::lifecycle::same_track(&note, p) && !note.links.iter().any(|l| l.to == p.id && l.rel == SUPERSEDES) {
+            if crate::lifecycle::replaces(&note, p, &all) && !note.links.iter().any(|l| l.to == p.id && l.rel == SUPERSEDES) {
                 note.links.push(Link { to: p.id.clone(), rel: SUPERSEDES.into() });
             }
         }

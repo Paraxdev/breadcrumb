@@ -298,3 +298,47 @@ fn a_link_leaves_a_stale_handoff_stale() {
     breadcrumb::ops::link(&v, &old, &other, None, false).unwrap();
     assert_eq!(v.get(&old).unwrap().updated, was);
 }
+
+#[test]
+fn the_same_session_keeps_its_older_handoff_live_while_it_names_open_items() {
+    let (_d, v) = common::vault();
+    let open = common::add(&v, "Release 43 crash", "bug", Some("app"), &[("state", "queued")]);
+    let (release, _) = handoff(&v, A, "Dev release 43", &["--body", &format!("Still open: {}.", open.id)]);
+    tick();
+    let (playtest, out) = handoff(&v, A, "Hit assist playtest", &["--body", "Tuned the cone."]);
+    assert!(superseded(&v, &playtest).is_empty(), "{out}");
+    assert!(out.contains(&format!("kept {} live, it names open items {}", v.get(&release).unwrap().handle(), open.id)), "{out}");
+    assert!(out.contains(&format!("breadcrumb update {playtest} --supersedes {release}")), "{out}");
+    assert!(digest(&v).contains("Dev release 43"));
+
+    tick();
+    let (carried, out) = handoff(&v, A, "Release 43 again", &["--body", &format!("Carried over: {}.", open.id)]);
+    assert!(superseded(&v, &carried).contains(&release), "{out}");
+}
+
+#[test]
+fn an_older_handoff_whose_items_landed_or_that_the_new_one_names_is_replaced() {
+    let (_d, v) = common::vault();
+    let item = common::add(&v, "Release 43 crash", "bug", Some("app"), &[("state", "done")]);
+    let (release, _) = handoff(&v, A, "Dev release 43", &["--body", &format!("Fixed {}.", item.id)]);
+    tick();
+    let (next, _) = handoff(&v, A, "Hit assist playtest", &[]);
+    assert_eq!(superseded(&v, &next), vec![release]);
+
+    let open = common::add(&v, "Cone too wide", "bug", Some("app"), &[("state", "queued")]);
+    let (older, _) = handoff(&v, A, "Playtest two", &["--body", &format!("Open: {}.", open.id)]);
+    tick();
+    let (newer, _) = handoff(&v, A, "Playtest three", &["--body", &format!("Follows {older}.")]);
+    assert!(superseded(&v, &newer).contains(&older));
+}
+
+#[test]
+fn a_track_still_replaces_its_own_and_names_the_open_items_it_dropped() {
+    let (_d, v) = common::vault();
+    let open = common::add(&v, "Cone too wide", "bug", Some("app"), &[("state", "queued")]);
+    let (first, _) = handoff(&v, A, "Aim state", &["--track", "aim", "--body", &format!("Open: {}.", open.id)]);
+    tick();
+    let (second, out) = handoff(&v, B, "Aim state two", &["--track", "aim"]);
+    assert_eq!(superseded(&v, &second), vec![first]);
+    assert!(out.contains(&format!("it named open items {} that this handoff does not", open.id)), "{out}");
+}
