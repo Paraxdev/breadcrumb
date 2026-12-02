@@ -234,6 +234,9 @@ pub fn run(v: &Vault, scope: &Scope, claude_dir: Option<&std::path::Path>) -> Ru
             let sev = if w.starts_with(crate::note::INVALID_YAML) { "error" } else { "warning" };
             err(path.clone(), id.clone(), sev, w.clone());
         }
+        if let Some(m) = crate::backlog::abandoned_text(n) {
+            err(path.clone(), id.clone(), "warning", m);
+        }
         if n.status != "active" && n.status != "archived" {
             err(path.clone(), id.clone(), "warning", format!("unknown status '{}'", n.status));
         }

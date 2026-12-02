@@ -76,7 +76,7 @@ fn next_skips_items_other_sessions_hold_and_the_board_shows_holders() {
     let it = cols.iter().flat_map(|c| &c.items).find(|i| i.id == first.id).unwrap();
     assert!(it.claim_stale && it.short().ends_with(" @s1 (stale)") && it.line().contains("@s1 (stale claim)"), "{}", it.line());
     assert_eq!(next(Some("s3")), Some(first.id.clone()), "a stale claim no longer keeps others away");
-    let ctx = breadcrumb::ops::context(&v, Some("app"), 15).unwrap();
+    let ctx = breadcrumb::digest::context(&v, Some("app"), 15).unwrap();
     assert!(ctx.contains(&format!("{} task p2 Second @s2 0m\n", second.id)), "{ctx}");
 }
 
@@ -113,4 +113,31 @@ fn cli_and_mcp_take_the_session_name_from_the_environment() {
     assert!(srv.call_tool("claim", &a).unwrap().ends_with("for neocad-49"));
     a.insert("release".into(), true.into());
     assert!(srv.call_tool("claim", &a).unwrap().starts_with("released "));
+}
+
+#[test]
+fn an_in_progress_item_nobody_touched_for_a_day_is_marked_and_next_offers_it_back() {
+    let (_d, v) = common::vault();
+    let quiet = common::add(&v, "Turkish language", "feature", Some("app"), &[("priority", "p2")]);
+    backlog::move_item(&v, &quiet.id, backlog::MoveReq { state: "in-progress".into(), ..Default::default() }).unwrap();
+    let fresh = common::add(&v, "Greek language", "feature", Some("app"), &[("priority", "p1")]);
+    backlog::move_item(&v, &fresh.id, backlog::MoveReq { state: "in-progress".into(), ..Default::default() }).unwrap();
+    let scope = Scope::Project { slug: "app".into(), with_global: false };
+    assert_eq!(backlog::next_as(&v, &scope, None, None, Some("s1")).unwrap().map(|n| n.id), None, "an item worked on today stays where it is");
+
+    go_quiet(&v, &quiet.id);
+    let cols = backlog::board(&v, &scope, &BoardFilter::default()).unwrap();
+    let line = |id: &str| cols.iter().flat_map(|c| &c.items).find(|i| i.id == id).unwrap().line();
+    assert!(line(&quiet.id).contains("(no owner, quiet 2d, next offers it)"), "{}", line(&quiet.id));
+    assert!(line(&fresh.id).contains("(no owner) 0m"), "{}", line(&fresh.id));
+    let ctx = breadcrumb::digest::context(&v, Some("app"), 15).unwrap();
+    assert!(ctx.contains("Turkish language (no owner, quiet 2d, next offers it)"), "{ctx}");
+
+    let problems = breadcrumb::doctor::check(&v);
+    assert!(problems.iter().any(|p| p.id.as_deref() == Some(quiet.id.as_str()) && p.message.contains("in progress with no owner and no write for 2d")), "{problems:?}");
+    assert!(!problems.iter().any(|p| p.id.as_deref() == Some(fresh.id.as_str()) && p.message.contains("no owner")));
+
+    let taken = backlog::next_as(&v, &scope, None, Some("s1"), Some("s1")).unwrap().unwrap();
+    assert_eq!(taken.id, quiet.id);
+    assert_eq!(backlog::assignee(&v.get(&quiet.id).unwrap()).as_deref(), Some("s1"));
 }
