@@ -438,6 +438,10 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         if !wfs.is_empty() {
             let names: Vec<String> = wfs.iter().map(|w| w.summary()).collect();
             writeln!(workflows, "Workflows: {}", names.join(", "))?;
+            let here = opts.cwd.clone().or_else(|| std::env::current_dir().ok());
+            if let Some(line) = here.and_then(|c| crate::workflow::drift_line(v, slug, &c)) {
+                workflows.push_str(&line);
+            }
         }
     }
     let scope = match project {
@@ -468,6 +472,11 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     }
     if let Some(l) = crate::lease::digest_line(&v.root) {
         writeln!(machine_text, "{l}")?;
+    }
+    if let (Some(slug), Some(here)) = (project, opts.cwd.clone().or_else(|| std::env::current_dir().ok()))
+        && let Some(l) = crate::worktree::digest_line(v, slug, &here)
+    {
+        machine_text.push_str(&l);
     }
     let landing = crate::land::digest_lines(v, project).unwrap_or_default();
     let mut todo_rows: Vec<(bool, String)> = vec![];

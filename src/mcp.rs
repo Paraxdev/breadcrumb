@@ -625,7 +625,41 @@ impl Server {
                             Ok(crate::workflow::status_text(&dir, &crate::workflow::status(&v, &slug, &dir)?))
                         }
                     }
-                    other => bail!("action must be list, save, install or status, got '{other}'"),
+                    "sync" => {
+                        let slug = crate::workflow::resolve_project(&v, s(a, "project").as_deref(), &cwd)?;
+                        let dir = crate::workflow::target_dir(&v, &slug, s(a, "to").map(PathBuf::from).as_deref(), &cwd)?;
+                        Ok(crate::workflow::sync_text(&crate::workflow::sync(&v, &slug, &dir, b(a, "force"), b(a, "commit"), &cwd)?))
+                    }
+                    other => bail!("action must be list, save, install, status or sync, got '{other}'"),
+                }
+            }
+            "worktree" => {
+                use crate::worktree as wt;
+                let cwd = self.cwd_of(a);
+                let slug = crate::workflow::resolve_project(&v, s(a, "project").as_deref(), &cwd)?;
+                let name = || req_s(a, "name");
+                match s(a, "action").as_deref().unwrap_or("list") {
+                    "new" => {
+                        let l = wt::layout(&v, &slug, &cwd)?;
+                        let n = name()?;
+                        let (base, branch, item) = (s(a, "base"), s(a, "branch"), s(a, "item"));
+                        let req = wt::NewReq { name: &n, base: base.as_deref(), branch: branch.as_deref(), item: item.as_deref(), fresh: b(a, "fresh") };
+                        Ok(wt::new_text(&wt::new(&v, &l, req)?, &l))
+                    }
+                    "list" => {
+                        let l = wt::layout(&v, &slug, &cwd)?;
+                        Ok(wt::list_text(&wt::entries(&v, &l, u(a, "stale").map_or(wt::STALE_DAYS, |d| d as u64))?, &l))
+                    }
+                    "release" => {
+                        let n = name()?;
+                        Ok(format!("released {} from {n}, the dir stays for the next worktree", wt::release(&v, &slug, &n)?))
+                    }
+                    "env" => wt::env_text(&wt::find(&v, &slug, &name()?)?, None),
+                    "gc" => {
+                        let l = wt::layout(&v, &slug, &cwd)?;
+                        Ok(wt::gc_text(&wt::gc(&v, &l, u(a, "older").map(|d| d as u64), b(a, "yes"))?, &l))
+                    }
+                    other => bail!("action must be new, list, release, env or gc, got '{other}'"),
                 }
             }
             "map" => {
@@ -907,6 +941,7 @@ const UNLISTED: &[(&str, &str)] = &[
     ("land", "force by"),
     ("sync", "fix apply"),
     ("project", "days mode dry_run prune ids auto"),
+    ("worktree", "yes base branch item fresh older stale"),
 ];
 
 /// One call that works, per tool or per tool and action.
@@ -940,6 +975,9 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("kinds", r#"{"define": {"name": "runbook", "fields": ["owner:string"]}}"#),
     ("workflow", r#"{"action": "list"}"#),
     ("workflow.save", r#"{"action": "save", "paths": ["flows/check.js"]}"#),
+    ("workflow.sync", r#"{"action": "sync", "commit": true}"#),
+    ("worktree", r#"{"action": "new", "name": "fix-x", "item": "abc12345"}"#),
+    ("worktree.gc", r#"{"action": "gc", "older": 7}"#),
     ("map", r#"{"action": "brief", "targets": ["src/db"]}"#),
     ("map.get", r#"{"action": "get", "area": "db"}"#),
     ("map.put", r#"{"action": "put", "area": "db", "lines": ["src/db/pool.rs:12 Pool, owns the connections"]}"#),
@@ -1222,12 +1260,17 @@ pub fn tool_defs() -> Vec<Value> {
             "replace": bl(),
             "remove_fields": arr(),
         }), &["name"])}), &[])),
-        tool("workflow", "Workflow scripts in the vault.", obj(with(json!({"project": st()}), json!({
-            "action": {"type": "string", "enum": ["list", "save", "install", "status"]},
-            "paths": {"type": "array", "items": {"type": "string"}, "description": "for save"},
+        tool("workflow", "Vault workflow scripts.", obj(with(json!({"project": st()}), json!({
+            "action": {"type": "string", "enum": ["list", "save", "install", "status", "sync"]},
+            "paths": {"type": "array", "items": {"type": "string"}},
             "to": st(),
             "force": bl(),
+            "commit": bl(),
         })), &[])),
+        tool("worktree", "Git worktrees with leased build dirs: new, list, release, gc (dry run unless yes).", obj(json!({
+            "action": {"type": "string", "enum": ["new", "list", "release", "env", "gc"]},
+            "name": st(),
+        }), &[])),
         tool("map", "Code maps: brief (default) targets before editing, put lines.", obj(with(json!({"project": st()}), json!({
             "action": {"type": "string", "enum": ["brief", "list", "get", "put"]},
             "targets": {"type": "array", "items": {"type": "string"}, "description": "files, dirs or areas"},
