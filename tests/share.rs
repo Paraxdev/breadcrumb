@@ -166,3 +166,62 @@ fn secrets_are_recognised() {
         assert!(share::secret_in(s).is_none(), "{s}");
     }
 }
+
+fn committed_repo(dir: &Path, v: &Vault) -> PathBuf {
+    let r = repo(dir);
+    common::git(&r, &["config", "user.name", "tester"]);
+    common::git(&r, &["config", "user.email", "tester@example.com"]);
+    std::fs::write(r.join("app.txt"), "one\n").unwrap();
+    common::git(&r, &["add", "app.txt"]);
+    common::git(&r, &["commit", "-q", "-m", "start"]);
+    ops::project_link(v, "shared", &r, None).unwrap();
+    share::init(v, None, Some(&r), "sync", &r).unwrap();
+    r
+}
+
+#[test]
+fn commit_pushes_then_commits_only_the_shared_folder() {
+    let (dir, v) = common::vault();
+    let r = committed_repo(dir.path(), &v);
+    let task = common::add(&v, "Login times out", "task", Some("shared"), &[]);
+    std::fs::write(r.join("app.txt"), "two\n").unwrap();
+    common::git(&r, &["add", "app.txt"]);
+
+    let rep = share::commit_at(&v, None, &r).unwrap();
+    assert!(rep.commit.is_some(), "{}", rep.text());
+    assert!(rep.files.iter().any(|f| f.contains(&task.id)), "{:?}", rep.files);
+    let last = common::git(&r, &["show", "--name-only", "--format=%s", "HEAD"]);
+    assert!(last.starts_with(share::COMMIT_MSG), "{last}");
+    assert!(last.lines().skip(1).filter(|l| !l.is_empty()).all(|l| l.starts_with(".breadcrumb/")), "{last}");
+    assert_eq!(common::git(&r, &["diff", "--cached", "--name-only"]), "app.txt", "the staged code change stays staged");
+
+    let again = share::commit_at(&v, None, &r).unwrap();
+    assert!(again.commit.is_none());
+    assert!(again.text().contains("nothing to commit"), "{}", again.text());
+}
+
+#[test]
+fn a_worktree_gets_its_own_shared_folder_and_status_says_where_notes_wait() {
+    let (dir, v) = common::vault();
+    let r = committed_repo(dir.path(), &v);
+    common::git(&r, &["add", ".breadcrumb"]);
+    common::git(&r, &["commit", "-q", "-m", "share"]);
+    let wt = dir.path().join("wt");
+    common::git(&r, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "lane"]);
+
+    assert_eq!(share::find_repo(&wt.join("src")).as_deref(), Some(wt.as_path()));
+    let task = common::add(&v, "Cache misses", "task", Some("shared"), &[]);
+    share::push_at(&v, None, &r, &PushOpts::default()).unwrap();
+    let pending = share::pending(&wt);
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    assert_eq!(std::fs::canonicalize(&pending[0].0).unwrap(), std::fs::canonicalize(&r).unwrap());
+    assert!(pending[0].1.iter().any(|f| f.contains(&task.id)));
+    let text = share::pending_text(&wt);
+    assert!(text.contains("uncommitted") && text.contains("breadcrumb share commit --repo"), "{text}");
+
+    let rep = share::commit_at(&v, None, &wt.join("src")).unwrap();
+    assert!(rep.commit.is_some());
+    assert!(common::git(&wt, &["show", "--name-only", "--format=", "HEAD"]).contains(&task.id));
+    assert_eq!(common::git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "lane");
+    assert_eq!(share::pending(&wt).len(), 1, "the main checkout still waits, the worktree is clean");
+}
