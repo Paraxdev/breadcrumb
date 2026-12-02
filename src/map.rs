@@ -134,6 +134,8 @@ pub enum Fresh {
     Moved(u64),
     Changed,
     Gone,
+    /// Missing here but in another worktree of the repo or on origin/HEAD, so not stale, just not pulled or merged yet.
+    Elsewhere,
     Unknown,
 }
 
@@ -204,11 +206,19 @@ impl CodeMap {
             return format!("{head}, freshness unknown, no checkout of the repo found here (pass repo)");
         }
         let mut stale: Vec<(String, &str)> = vec![];
-        let (mut count, mut moved) = (0, 0);
+        let mut away: Vec<&str> = vec![];
+        let (mut count, mut moved, mut absent) = (0, 0, 0);
         for (l, s) in self.lines.iter().zip(states) {
             let why = match s {
                 Fresh::Moved(_) => {
                     moved += 1;
+                    continue;
+                }
+                Fresh::Elsewhere => {
+                    absent += 1;
+                    if !away.contains(&l.file.as_str()) {
+                        away.push(&l.file);
+                    }
                     continue;
                 }
                 Fresh::Changed => "changed",
@@ -220,12 +230,19 @@ impl CodeMap {
                 stale.push((l.file.clone(), why));
             }
         }
-        if count == 0 && moved == 0 {
+        if count == 0 && moved == 0 && absent == 0 {
             return format!("{head}, all fresh");
         }
-        let mut out = format!("{head}, {} fresh", n - count - moved);
+        let mut out = format!("{head}, {} fresh", n - count - moved - absent);
         if moved > 0 {
             out.push_str(&format!(", {moved} moved"));
+        }
+        if absent > 0 {
+            let mut named: Vec<String> = away.iter().take(HEADER_FILES).map(|f| f.to_string()).collect();
+            if away.len() > HEADER_FILES {
+                named.push(format!("+{} files", away.len() - HEADER_FILES));
+            }
+            out.push_str(&format!(", {absent} not in this checkout yet ({}), pass repo with the worktree that has them", named.join(", ")));
         }
         if count > 0 {
             let mut named: Vec<String> = stale.iter().take(HEADER_FILES).map(|(f, w)| format!("{f} {w}")).collect();
@@ -255,6 +272,7 @@ impl CodeMap {
 fn line_text(l: &MapLine, s: Fresh) -> String {
     match s {
         Fresh::Changed | Fresh::Gone => format!("[stale] {}", l.text),
+        Fresh::Elsewhere => format!("[not here yet] {}", l.text),
         Fresh::Moved(to) => {
             let old = l.line.as_deref().unwrap_or("");
             let at = format!("{}:{old}", l.file);
@@ -316,7 +334,10 @@ fn line_warnings(repo: &Path, lines: &[MapLine], blobs: &HashMap<String, Option<
         match blobs.get(&l.file) {
             Some(Some(h)) if h == DIR => continue,
             _ if l.dir => {
-                out.push(format!("{at} directory not found"));
+                match elsewhere(repo, &l.file) {
+                    Some(w) => out.push(format!("{at} not in this checkout yet, it is in {w}")),
+                    None => out.push(format!("{at} directory not found")),
+                }
                 continue;
             }
             _ => {}
@@ -324,7 +345,10 @@ fn line_warnings(repo: &Path, lines: &[MapLine], blobs: &HashMap<String, Option<
         let present = blobs.get(&l.file).is_none_or(Option::is_some);
         let text = texts.entry(&l.file).or_insert_with(|| present.then(|| std::fs::read(repo.join(&l.file)).ok()).flatten().map(|b| String::from_utf8_lossy(&b).into_owned()));
         let Some(text) = text else {
-            out.push(format!("{at} file not found"));
+            match elsewhere(repo, &l.file) {
+                Some(w) => out.push(format!("{at} not in this checkout yet, it is in {w}")),
+                None => out.push(format!("{at} file not found")),
+            }
             continue;
         };
         let Some(range) = l.line.as_deref() else { continue };
@@ -619,7 +643,31 @@ fn check_all(maps: &[CodeMap], repo: Option<&Path>) -> Vec<Vec<Fresh>> {
             }
         }
     }
-    maps.iter().map(|m| m.states(cur.as_ref(), &texts)).collect()
+    let mut found: HashMap<String, bool> = HashMap::new();
+    maps.iter()
+        .map(|m| {
+            let mut st = m.states(cur.as_ref(), &texts);
+            for (l, s) in m.lines.iter().zip(st.iter_mut()) {
+                if *s == Fresh::Gone && let Some(r) = repo && *found.entry(l.file.clone()).or_insert_with(|| elsewhere(r, &l.file).is_some()) {
+                    *s = Fresh::Elsewhere;
+                }
+            }
+            st
+        })
+        .collect()
+}
+
+/// Where a path missing from the checkout `repo` is: `the worktree <dir>` of another checkout of the repo that has it,
+/// else `origin/HEAD` when that holds it. None when neither does.
+fn elsewhere(repo: &Path, file: &str) -> Option<String> {
+    let here = std::fs::canonicalize(repo).ok();
+    let list = crate::git::ok(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    for t in list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from) {
+        if std::fs::canonicalize(&t).ok() != here && t.join(file).exists() {
+            return Some(format!("the worktree {}", path_str(&t)));
+        }
+    }
+    crate::git::run(repo, &["cat-file", "-e", &format!("origin/HEAD:{file}")]).ok().filter(|o| o.status.success()).map(|_| "origin/HEAD".to_string())
 }
 
 pub fn get_text(v: &Vault, project: &str, area: &str, repo: Option<&Path>) -> Result<String> {
