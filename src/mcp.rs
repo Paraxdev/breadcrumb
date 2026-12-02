@@ -214,6 +214,10 @@ impl Server {
                 Some(n) => format::ack("acknowledged", &n),
                 None => "no unacknowledged answer".to_string(),
             }),
+            "defer" => Ok(match question::defer(v, &req_s(a, "id")?, by.as_deref().unwrap_or("agent"))? {
+                Some(n) => format::ack("deferred to its claimer", &n),
+                None => "no answer to defer".to_string(),
+            }),
             "withdraw" => Ok(format::ack("withdrew the question on", &question::withdraw(v, &req_s(a, "id")?, by.as_deref().unwrap_or("agent"))?)),
             "list" => {
                 let has_scope = s(a, "project").is_some() || b(a, "global") || v.detect_project(&self.cwd_of(a)).is_some();
@@ -1183,9 +1187,9 @@ pub fn tool_defs() -> Vec<Value> {
         })), &["id", "state"])),
         tool("next", "Top free queued item, claim starts it.", obj(with(json!({"project": st()}), json!({"claim": bl(), "by": by()})), &[])),
         tool("claim", "Claim an item, a handoff or track:name, release frees it.", obj(with(id(), json!({"by": by(), "release": bl(), "force": {"type": "boolean", "description": "even if another holds it"}})), &["id"])),
-        tool("question", "Ask the user about an item (locks it unless soft), or act on an answer.", obj(json!({
-            "action": {"type": "string", "enum": ["ask", "list", "answer", "ack", "withdraw"]},
-            "id": {"type": "string", "description": "item id, abc123.1 to answer, none on ask files a new idea"},
+        tool("question", "Ask the user about an item (locks it unless soft) or act on an answer.", obj(json!({
+            "action": {"type": "string", "enum": ["ask", "list", "answer", "ack", "defer", "withdraw"]},
+            "id": {"type": "string", "description": "item id, abc123.1 to answer, none on ask files an idea"},
             "text": st(),
             "options": {"type": "array", "items": {"type": ["string", "object"]}},
             "multi": bl(),

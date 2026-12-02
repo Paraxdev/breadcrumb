@@ -362,7 +362,7 @@ fn trim_to_budget(head: &str, mut blocks: Vec<(Option<&'static str>, String)>, o
             }
             // The board block ends with the answers that arrived, how many more did, and a review line, those ask the
             // agent to act too.
-            let act = |l: &str| l.starts_with("answer arrived on ") || l.starts_with("Review: ") || (l.starts_with('+') && l.trim_end().ends_with("see `breadcrumb questions`"));
+            let act = |l: &str| l.starts_with("answer arrived on ") || l.starts_with("Review: ") || l.starts_with(crate::question::DEFER_HINT) || (l.starts_with('+') && l.trim_end().ends_with("see `breadcrumb questions`"));
             let mut lines: Vec<&str> = blocks[i].1.split_inclusive('\n').collect();
             let Some(last) = lines.iter().rposition(|l| !act(l)) else { break };
             lines.remove(last);
