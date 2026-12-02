@@ -497,3 +497,21 @@ fn the_handoff_this_session_wrote_or_holds_leads_its_digest() {
     assert!(yours(&d, &mine), "{d}");
     assert!(yours(&digest_as(&e, A), &theirs));
 }
+
+#[test]
+fn an_old_handoff_that_names_no_items_does_not_lead_over_a_much_newer_settled_one() {
+    let e = setup(&[]);
+    let item = common::add(&e.v, "Release 41", "feature", Some("app"), &[]);
+    let old = aged_handoff(&e.v, "Crash investigation", "Read logs, nothing deployed.", 150, 150);
+    let release = aged_handoff(&e.v, "Dev release 41", &format!("Shipped {}.", item.id), 24, 24);
+    mv(&e.v, &item.id, "review");
+    let d = digest(&e);
+    assert!(!d.contains("Latest handoff"), "{d}");
+    let others = others_block(&d);
+    assert!(others[0].starts_with(&release.handle()) && others[0].contains("[settled"), "{d}");
+    assert!(others[1].starts_with(&old.handle()) && others[1].ends_with(&format!("[names no items, written 5d before {}]", release.handle())), "{d}");
+
+    let fresh = aged_handoff(&e.v, "Docs pass", "Halfway through.", 30, 30);
+    let d = digest(&e);
+    assert!(d.contains(&format!("Latest handoff {} (", fresh.handle())), "written within 12h of the settled one it still leads: {d}");
+}

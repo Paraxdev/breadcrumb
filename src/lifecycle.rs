@@ -286,13 +286,29 @@ pub fn replaces(new: &Note, old: &Note, all: &[Note]) -> bool {
 /// names it by id or slug, or settled. Covered wins, it names where to look. `live` is newest first.
 pub fn handoff_marks(live: &[&Note], all: &[Note]) -> HashMap<String, String> {
     let words: Vec<HashSet<String>> = live.iter().map(|n| name_words(n).into_iter().collect()).collect();
-    live.iter()
+    let mut marks: HashMap<String, String> = live
+        .iter()
         .filter_map(|h| {
             let slug = h.slug();
             let cover = live.iter().zip(&words).find(|(n, w)| (&n.created, &n.id) > (&h.created, &h.id) && (w.contains(&h.id) || slug.as_ref().is_some_and(|s| w.contains(s))));
             mark_text(h, cover.map(|(n, _)| *n), all).map(|m| (h.id.clone(), m))
         })
-        .collect()
+        .collect();
+    // A handoff naming no items is never settled, so without this an old one would lead long after newer work landed.
+    let gap = chrono::Duration::hours(HANDOFF_FRESH_HOURS);
+    let settled_at: Vec<&Note> = live.iter().copied().filter(|n| marks.get(&n.id).is_some_and(|m| m.starts_with("settled"))).collect();
+    let quiet: Vec<(String, String)> = live
+        .iter()
+        .filter(|h| !marks.contains_key(&h.id) && named_items(h, all).is_empty())
+        .filter_map(|h| {
+            let n = settled_at.iter().filter(|n| n.updated - h.updated > gap).max_by_key(|n| n.updated)?;
+            let hours = (n.updated - h.updated).num_hours();
+            let span = if hours >= 48 { format!("{}d", hours / 24) } else { format!("{hours}h") };
+            Some((h.id.clone(), format!("names no items, written {span} before {}", n.handle())))
+        })
+        .collect();
+    marks.extend(quiet);
+    marks
 }
 
 fn mark_text(h: &Note, cover: Option<&Note>, all: &[Note]) -> Option<String> {
