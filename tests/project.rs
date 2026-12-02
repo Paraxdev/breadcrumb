@@ -94,12 +94,12 @@ fn linking_a_directory_another_project_holds_is_refused_and_move_takes_it() {
     let dir = d.path().join("shared");
     let child = dir.join("sub");
     std::fs::create_dir_all(&child).unwrap();
-    ops::project_link(&v, "first", &dir, None).unwrap();
+    let held = ops::project_link(&v, "first", &dir, None).unwrap().project.paths;
 
     let e = ops::project_link(&v, "second", &dir, None).unwrap_err().to_string();
     assert!(e.contains("project first") && e.contains("project link second --path") && e.contains("--move"), "{e}");
     assert!(v.load_project("second").unwrap().is_none(), "a refusal creates nothing");
-    assert_eq!(v.load_project("first").unwrap().unwrap().paths.len(), 1);
+    assert_eq!(v.load_project("first").unwrap().unwrap().paths, held);
 
     let again = ops::project_link(&v, "first", &dir, None).unwrap();
     assert!(again.added_path.is_none() && again.moved_from.is_empty(), "the holder linking it again is a no-op");
@@ -156,8 +156,8 @@ fn a_git_remote_another_project_holds_is_refused_and_move_takes_it() {
         common::git(r, &["init", "-q"]);
         common::git(r, &["remote", "add", "origin", "git@github.com:me/app.git"]);
     }
-    ops::project_link(&v, "first", &repo, None).unwrap();
-    let e = ops::project_link(&v, "second", &clone, None).unwrap_err().to_string();
+    let held = ops::project_link(&v, "first", &repo, None).unwrap().project.paths;
+    let e =ops::project_link(&v, "second", &clone, None).unwrap_err().to_string();
     assert!(e.contains("is a clone of github.com/me/app, which project first already holds") && e.contains("project link second --path") && e.contains("--move"), "{e}");
     assert!(v.load_project("second").unwrap().is_none());
     ops::project_link(&v, "first", &clone, None).unwrap();
@@ -165,7 +165,7 @@ fn a_git_remote_another_project_holds_is_refused_and_move_takes_it() {
     let r = ops::project_link_with(&v, "second", &clone, None, true).unwrap();
     assert_eq!(r.moved_from, vec!["first"]);
     let first = v.load_project("first").unwrap().unwrap();
-    assert!(first.remotes.is_empty() && first.paths.len() == 1, "{first:?}");
+    assert!(first.remotes.is_empty() && first.paths == held, "{first:?}");
     assert_eq!(v.load_project("second").unwrap().unwrap().remotes, vec!["github.com/me/app"]);
 }
 
@@ -282,7 +282,8 @@ fn search_names_a_project_whose_slug_or_name_it_mentions_with_its_paths() {
     let r = ops::search(&v, "breadcrumb repo source", &ops::Scope::All, &Default::default()).unwrap();
     assert_eq!(r.projects.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>(), ["breadcrumb"]);
     let text = breadcrumb::format::search_text(&r, "all");
-    assert!(text.starts_with(&format!("project breadcrumb (Breadcrumb memory) paths: {}\n", ds.replace('\\', "/"))), "{text}");
+    let paths = v.load_project("breadcrumb").unwrap().unwrap().paths;
+    assert!(paths[0] == ds.replace('\\', "/") && text.starts_with(&format!("project breadcrumb (Breadcrumb memory) paths: {}\n", paths.join(", "))), "{text}");
     assert!(breadcrumb::format::search_rows(&r, None).starts_with("project breadcrumb"));
 
     let r = ops::search(&v, "memory", &ops::Scope::All, &Default::default()).unwrap();
