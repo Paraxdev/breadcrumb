@@ -265,6 +265,23 @@ pub fn settled(h: &Note, all: &[Note]) -> Option<usize> {
     (!named.is_empty() && named.iter().all(landed)).then_some(named.len())
 }
 
+/// Backlog items `old` names that have not landed and `new` does not name, empty when `new` names `old` itself.
+pub fn left_open<'a>(new: &Note, old: &Note, all: &'a [Note]) -> Vec<&'a Note> {
+    let words: HashSet<String> = name_words(new).into_iter().collect();
+    if words.contains(&old.id) || old.slug().is_some_and(|s| words.contains(&s)) {
+        return vec![];
+    }
+    let carried = named_items(new, all);
+    let landed = |n: &Note| n.is_archived() || matches!(state(n).as_str(), "review" | "done" | "shipped" | "rejected");
+    named_items(old, all).into_iter().filter(|n| !landed(n) && !carried.iter().any(|c| c.id == n.id)).collect()
+}
+
+/// Whether `add` of `new` replaces `old` by itself: the same track, or the same session when `old` hands over no open
+/// item that `new` leaves out.
+pub fn replaces(new: &Note, old: &Note, all: &[Note]) -> bool {
+    same_track(new, old) && (track(new).is_some() || left_open(new, old, all).is_empty())
+}
+
 /// Why each live handoff that no longer leads does not, by id: covered by the newest live handoff created after it that
 /// names it by id or slug, or settled. Covered wins, it names where to look. `live` is newest first.
 pub fn handoff_marks(live: &[&Note], all: &[Note]) -> HashMap<String, String> {
@@ -409,13 +426,37 @@ pub fn handoff_report(v: &Vault, h: &Note, mcp: bool) -> String {
     use std::fmt::Write;
     let all = v.load_notes();
     let by_id: HashMap<&str, &Note> = all.iter().map(|n| (n.id.as_str(), n)).collect();
-    let replaced: Vec<String> = h.links.iter().filter(|l| l.rel == SUPERSEDES).map(|l| by_id.get(l.to.as_str()).map_or_else(|| l.to.clone(), |n| handoff_line(n))).collect();
+    let ids = |ns: Vec<&Note>| ns.iter().map(|n| n.id.clone()).collect::<Vec<_>>().join(", ");
+    let retire_cmd = |n: &Note| if mcp { format!("update {{\"id\": \"{}\", \"supersedes\": [\"{}\"]}}", h.id, n.id) } else { format!("breadcrumb update {} --supersedes {}", h.id, n.id) };
+    let gone: HashSet<&str> = h.links.iter().filter(|l| l.rel == SUPERSEDES).map(|l| l.to.as_str()).collect();
+    let replaced: Vec<String> = h
+        .links
+        .iter()
+        .filter(|l| l.rel == SUPERSEDES)
+        .map(|l| match by_id.get(l.to.as_str()) {
+            Some(n) => match ids(left_open(h, n, &all)) {
+                open if open.is_empty() => handoff_line(n),
+                open => format!("{}, it named open items {open} that this handoff does not", handoff_line(n)),
+            },
+            None => l.to.clone(),
+        })
+        .collect();
     let lapsed = Lapsed::of(&all);
     let live = live_handoffs(&all, h.project.as_deref(), &lapsed);
     let marks = handoff_marks(&live, &all);
-    let mut others: Vec<&Note> = live.iter().copied().filter(|n| n.id != h.id).collect();
+    let (kept, mut others): (Vec<&Note>, Vec<&Note>) =
+        live.iter().copied().filter(|n| n.id != h.id).partition(|n| !gone.contains(n.id.as_str()) && same_track(h, n) && !left_open(h, n, &all).is_empty());
     unmarked_first(&mut others, &marks);
     let mut s = replaced.iter().map(|r| format!("superseded {r}")).collect::<Vec<_>>().join("\n");
+    for n in &kept {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        let _ = write!(s, "kept {} live, it names open items {}, carry them over or retire it:\n    {}", n.handle(), ids(left_open(h, n, &all)), retire_cmd(n));
+    }
+    if !kept.is_empty() && others.is_empty() {
+        return s;
+    }
     match (s.is_empty(), others.is_empty()) {
         (true, true) => return "superseded nothing, no other live handoff".into(),
         (false, true) => return s,
@@ -425,8 +466,7 @@ pub fn handoff_report(v: &Vault, h: &Note, mcp: bool) -> String {
     s.push_str("other live handoffs, each with the command that retires it if this handoff replaces it:");
     for n in others.iter().take(REPORT_MAX) {
         let mark = marks.get(&n.id).map(|m| format!(" [{m}]")).unwrap_or_default();
-        let retire = if mcp { format!("update {{\"id\": \"{}\", \"supersedes\": [\"{}\"]}}", h.id, n.id) } else { format!("breadcrumb update {} --supersedes {}", h.id, n.id) };
-        let _ = write!(s, "\n  {}{mark}\n    {retire}", handoff_line(n));
+        let _ = write!(s, "\n  {}{mark}\n    {}", handoff_line(n), retire_cmd(n));
     }
     let rest: Vec<&Note> = others.iter().skip(REPORT_MAX).copied().collect();
     if !rest.is_empty() {
