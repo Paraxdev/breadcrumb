@@ -1141,6 +1141,21 @@ pub enum WorkflowCmd {
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
     },
+    /// Two-way sync of stored workflows with the local .claude/workflows, the side changed since the last sync wins
+    Sync {
+        /// Project slug (default: detected from the current directory)
+        #[arg(long, short = 'p')]
+        project: Option<String>,
+        /// Project directory (default: the project containing the cwd, else its first recorded path)
+        #[arg(long, value_name = "DIR")]
+        to: Option<PathBuf>,
+        /// Settle conflicts (changed on both sides) by copying the newer side
+        #[arg(long)]
+        force: bool,
+        /// Commit the local files it changed in the project repo (only those paths, never pushes)
+        #[arg(long)]
+        commit: bool,
+    },
     /// Stored workflows of the current project and global
     List {
         /// Project slug (default: detected from the current directory)
@@ -2849,6 +2864,15 @@ fn workflow_cmd(out: &Out, v: &Vault, wc: WorkflowCmd, cwd: &Path) -> Result<i32
             let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
             let st = workflow::status(v, &slug, &dir)?;
             out.emit(workflow::status_text(&dir, &st), json!({"project": slug, "dir": path_str(&dir), "workflows": st}));
+        }
+        WorkflowCmd::Sync { project, to, force, commit } => {
+            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
+            let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
+            let r = workflow::sync(v, &slug, &dir, force, commit, cwd)?;
+            out.emit(workflow::sync_text(&r), json!({"project": slug, "report": r}));
+            if !r.conflicts().is_empty() {
+                return Ok(1);
+            }
         }
         WorkflowCmd::List { project, all } => {
             let sc = ops::resolve_scope(v, &ScopeArgs { project, global: false, all }.sel(), cwd)?;

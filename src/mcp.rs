@@ -615,7 +615,12 @@ impl Server {
                             Ok(crate::workflow::status_text(&dir, &crate::workflow::status(&v, &slug, &dir)?))
                         }
                     }
-                    other => bail!("action must be list, save, install or status, got '{other}'"),
+                    "sync" => {
+                        let slug = crate::workflow::resolve_project(&v, s(a, "project").as_deref(), &cwd)?;
+                        let dir = crate::workflow::target_dir(&v, &slug, s(a, "to").map(PathBuf::from).as_deref(), &cwd)?;
+                        Ok(crate::workflow::sync_text(&crate::workflow::sync(&v, &slug, &dir, b(a, "force"), b(a, "commit"), &cwd)?))
+                    }
+                    other => bail!("action must be list, save, install, status or sync, got '{other}'"),
                 }
             }
             "map" => {
@@ -930,6 +935,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("kinds", r#"{"define": {"name": "runbook", "fields": ["owner:string"]}}"#),
     ("workflow", r#"{"action": "list"}"#),
     ("workflow.save", r#"{"action": "save", "paths": ["flows/check.js"]}"#),
+    ("workflow.sync", r#"{"action": "sync", "commit": true}"#),
     ("map", r#"{"action": "brief", "targets": ["src/db"]}"#),
     ("map.get", r#"{"action": "get", "area": "db"}"#),
     ("map.put", r#"{"action": "put", "area": "db", "lines": ["src/db/pool.rs:12 Pool, owns the connections"]}"#),
@@ -1212,11 +1218,12 @@ pub fn tool_defs() -> Vec<Value> {
             "replace": bl(),
             "remove_fields": arr(),
         }), &["name"])}), &[])),
-        tool("workflow", "Workflow scripts in the vault.", obj(with(json!({"project": st()}), json!({
-            "action": {"type": "string", "enum": ["list", "save", "install", "status"]},
-            "paths": {"type": "array", "items": {"type": "string"}, "description": "for save"},
+        tool("workflow", "Vault workflow scripts.", obj(with(json!({"project": st()}), json!({
+            "action": {"type": "string", "enum": ["list", "save", "install", "status", "sync"]},
+            "paths": {"type": "array", "items": {"type": "string"}},
             "to": st(),
             "force": bl(),
+            "commit": bl(),
         })), &[])),
         tool("map", "Code maps: brief (default) targets before editing, put lines.", obj(with(json!({"project": st()}), json!({
             "action": {"type": "string", "enum": ["brief", "list", "get", "put"]},
