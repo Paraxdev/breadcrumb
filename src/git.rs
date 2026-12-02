@@ -296,6 +296,11 @@ fn run_within(dir: &Path, args: &[&str], limit: std::time::Duration) -> Option<V
     }
 }
 
+/// Whether `rev` holds commit `sha`, false when it does not, either is unknown or git takes longer than `limit`.
+pub fn is_ancestor(dir: &Path, sha: &str, rev: &str, limit: std::time::Duration) -> bool {
+    run_within(dir, &["merge-base", "--is-ancestor", sha, rev], limit).is_some()
+}
+
 /// The full sha of the commit `rev` names in the checkout at `dir`, None when it names none or git takes longer than `limit`.
 pub fn resolve_commit(dir: &Path, rev: &str, limit: std::time::Duration) -> Option<String> {
     let spec = format!("{rev}^{{commit}}");

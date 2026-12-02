@@ -811,3 +811,29 @@ fn a_move_to_review_warns_of_an_unpushed_entry_and_a_reader_is_not_its_builder()
     ok(&e, "z", &["move", &d, "review", "--step", "try it"]);
     assert_eq!(built_by(&e, &d).as_deref(), Some("z"));
 }
+
+#[test]
+fn an_old_entry_the_gate_branch_holds_leaves_the_list_and_digest() {
+    let e = setup();
+    item(&e, "x", "queued");
+    let shas = commits(&e, 1);
+    let dir = e._d.path().join("repo");
+    let branch = common::git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    std::fs::write(e.v.project_dir("fx").join("land-ci.toml"), format!("branch = \"{branch}\"\n")).unwrap();
+    ok(&e, "w", &["land", "-p", "fx", "add", &shas[0]]);
+    ok(&e, "w", &["land", "-p", "fx", "add", S2, "--force"]);
+    assert!(ok(&e, "r", &["land", "-p", "fx", "list"]).contains(&shas[0][..7]), "a fresh entry stays");
+
+    let mut es = entries(&e);
+    for x in es.iter_mut() {
+        x.at = chrono::Utc::now() - chrono::Duration::hours(30);
+    }
+    std::fs::write(queue_file(&e), es.iter().map(|x| serde_json::to_string(x).unwrap() + "\n").collect::<String>()).unwrap();
+    let list = ok(&e, "r", &["land", "-p", "fx", "list"]);
+    assert!(!list.contains("1. ") && list.contains("2. 2222222") && list.contains(&format!("1 on the gate branch for a day or more ({})", &shas[0][..7])), "{list}");
+    assert!(ok(&e, "r", &["land", "-p", "fx", "list", "--all"]).contains("on the gate branch already"));
+    let d = digest(&e, "r");
+    assert!(d.contains("1 to land") && !d.contains(&shas[0][..7]), "{d}");
+    ok(&e, "r", &["land", "-p", "fx", "drop", &shas[0]]);
+    assert_eq!(entries(&e).len(), 1);
+}
