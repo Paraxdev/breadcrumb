@@ -22,4 +22,4 @@ jobs:
           git config --global user.email "ci@example.invalid"
           git config --global init.defaultBranch main
       - run: cargo build --locked
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
