@@ -330,6 +330,11 @@ fn process_running(pid: u32, proc_start: Option<&str>) -> bool {
 
 #[cfg(not(windows))]
 fn process_running(pid: u32, _proc_start: Option<&str>) -> bool {
-    let proc = std::path::Path::new("/proc");
-    !proc.is_dir() || proc.join(pid.to_string()).exists()
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const EPERM: i32 = 1;
+    // Note: macOS has no /proc, signal 0 asks the kernel on every unix, EPERM means it runs under another user.
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    pid > 0 && (unsafe { kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM))
 }
