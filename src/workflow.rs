@@ -512,3 +512,208 @@ pub fn save_text(saved: &[Saved]) -> String {
     }
     out
 }
+
+pub const SYNC_COMMIT_MSG: &str = "chore: sync workflows from breadcrumb";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncAction {
+    Same,
+    ToLocal,
+    ToVault,
+    Conflict,
+}
+
+impl SyncAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            SyncAction::Same => "same",
+            SyncAction::ToLocal => "vault to local",
+            SyncAction::ToVault => "local to vault",
+            SyncAction::Conflict => "conflict",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SyncFile {
+    pub name: String,
+    pub action: SyncAction,
+    /// A conflict settled by force, the newer side copied over the other.
+    pub forced: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SyncReport {
+    pub dir: String,
+    pub files: Vec<SyncFile>,
+    /// The project repo commit holding the local changes, with commit on.
+    pub commit: Option<String>,
+    /// Changed local files git ignores, left out of the commit.
+    pub ignored: Vec<String>,
+}
+
+impl SyncReport {
+    pub fn conflicts(&self) -> Vec<&str> {
+        self.files.iter().filter(|f| f.action == SyncAction::Conflict).map(|f| f.name.as_str()).collect()
+    }
+}
+
+fn hash(text: &str) -> String {
+    crate::util::sha256_hex(normalize_newlines(text).as_bytes())
+}
+
+fn sync_state_path(v: &Vault) -> PathBuf {
+    v.root.join(".local").join("workflow-sync.json")
+}
+
+/// Keyed per checkout, since every PC and worktree has its own local copies.
+fn sync_key(slug: &str, local_dir: &Path) -> String {
+    format!("{slug} {}", crate::project::normalize_path(&path_str(local_dir)))
+}
+
+type Bases = HashMap<String, HashMap<String, String>>;
+
+fn load_bases(v: &Vault) -> Bases {
+    read_text(&sync_state_path(v)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn local_is_newer(w: &Workflow, local: &Path) -> bool {
+    mtime(local) > w.saved.or_else(|| mtime(&w.path))
+}
+
+/// Two-way sync of the project's stored workflows with `<dir>/.claude/workflows`. A file changed on one side since the
+/// last sync goes to the other, one changed on both is a conflict left alone unless `force`, which copies the newer side.
+/// Without a recorded last sync the newer side wins. Missing files are copied, deletions are not synced.
+pub fn sync(v: &Vault, slug: &str, dir: &Path, force: bool, commit: bool, cwd: &Path) -> Result<SyncReport> {
+    let local_dir = dir.join(LOCAL_DIR);
+    let key = sync_key(slug, &local_dir);
+    let mut all_bases = load_bases(v);
+    let mut bases = all_bases.remove(&key).unwrap_or_default();
+    let stored = list(v, &Scope::Project { slug: slug.to_string(), with_global: false });
+    let mut names: Vec<String> = stored.iter().map(|w| w.name.clone()).collect();
+    names.extend(js_files(&local_dir).iter().map(|p| stem(p)).filter(|n| !stored.iter().any(|w| &w.name == n)));
+    let mut rep = SyncReport { dir: path_str(&local_dir), ..Default::default() };
+    let mut to_vault = vec![];
+    let mut to_local = vec![];
+    for name in names {
+        let w = stored.iter().find(|w| w.name == name);
+        let local = local_dir.join(format!("{name}.js"));
+        let vault_text = w.map(|w| read_text(&w.path)).transpose()?;
+        let local_text = std::fs::read_to_string(&local).ok();
+        let mut forced = false;
+        let action = match (&vault_text, &local_text, w) {
+            (Some(vt), Some(lt), _) if same_text(vt, lt) => SyncAction::Same,
+            (Some(_), None, _) => SyncAction::ToLocal,
+            (None, Some(_), _) => SyncAction::ToVault,
+            (Some(vt), Some(lt), Some(w)) => {
+                let newer = if local_is_newer(w, &local) { SyncAction::ToVault } else { SyncAction::ToLocal };
+                match bases.get(&name) {
+                    Some(b) => match (&hash(vt) != b, &hash(lt) != b) {
+                        (true, false) => SyncAction::ToLocal,
+                        (false, true) => SyncAction::ToVault,
+                        _ if force => {
+                            forced = true;
+                            newer
+                        }
+                        _ => SyncAction::Conflict,
+                    },
+                    None => newer,
+                }
+            }
+            _ => continue,
+        };
+        match action {
+            SyncAction::ToLocal => {
+                let text = vault_text.unwrap_or_default();
+                atomic_write(&local, text.as_bytes())?;
+                bases.insert(name.clone(), hash(&text));
+                to_local.push(local.clone());
+            }
+            SyncAction::ToVault | SyncAction::Same => {
+                bases.insert(name.clone(), hash(local_text.as_deref().unwrap_or_default()));
+                if action == SyncAction::ToVault {
+                    to_vault.push(local.clone());
+                }
+            }
+            SyncAction::Conflict => {}
+        }
+        rep.files.push(SyncFile { name, action, forced });
+    }
+    if !to_vault.is_empty() {
+        save(v, &to_vault, Some(slug), false, cwd)?;
+    }
+    all_bases.insert(key, bases);
+    atomic_write(&sync_state_path(v), serde_json::to_string_pretty(&all_bases)?.as_bytes())?;
+    if commit && !to_local.is_empty() {
+        commit_local(dir, &to_local, &mut rep)?;
+    }
+    Ok(rep)
+}
+
+/// Commits only the given files in the project repo, never pushes. Files git ignores are reported, never forced in.
+fn commit_local(dir: &Path, files: &[PathBuf], rep: &mut SyncReport) -> Result<()> {
+    crate::git::toplevel(dir).with_context(|| format!("{} is not in a git repo, nothing committed", path_str(dir)))?;
+    let mut paths = vec![];
+    for f in files {
+        let p = path_str(f);
+        if crate::git::run(dir, &["check-ignore", "-q", "--", &p])?.status.success() {
+            rep.ignored.push(stem(f));
+        } else {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let with_paths = |head: &[&'static str]| -> Vec<String> { head.iter().map(|s| s.to_string()).chain(paths.iter().cloned()).collect() };
+    let run = |args: Vec<String>| {
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        crate::git::run(dir, &refs)
+    };
+    let added = run(with_paths(&["add", "--"]))?;
+    if !added.status.success() {
+        bail!("git add failed: {}", String::from_utf8_lossy(&added.stderr).trim());
+    }
+    if run(with_paths(&["diff", "--cached", "--quiet", "--"]))?.status.success() {
+        return Ok(());
+    }
+    let done = run(with_paths(&["commit", "-q", "-m", SYNC_COMMIT_MSG, "--"]))?;
+    if !done.status.success() {
+        bail!("git commit failed: {}", String::from_utf8_lossy(&done.stderr).trim());
+    }
+    rep.commit = Some(crate::git::ok(dir, &["rev-parse", "--short", "HEAD"])?);
+    Ok(())
+}
+
+pub fn sync_text(r: &SyncReport) -> String {
+    let mut out = format!("{}\n", r.dir);
+    if r.files.is_empty() {
+        out.push_str("no workflows in the vault or locally\n");
+    }
+    for f in &r.files {
+        let _ = writeln!(out, "  {:<16} {}{}", f.action.label(), f.name, if f.forced { " (conflict, newer side forced)" } else { "" });
+    }
+    let conflicts = r.conflicts();
+    if !conflicts.is_empty() {
+        let _ = writeln!(out, "conflict: {} changed in the vault and locally since the last sync, both kept, --force copies the newer side", conflicts.join(", "));
+    }
+    if let Some(c) = &r.commit {
+        let _ = writeln!(out, "committed {c} in the project repo");
+    }
+    if !r.ignored.is_empty() {
+        let _ = writeln!(out, "not committed, git ignores: {}", r.ignored.join(", "));
+    }
+    out
+}
+
+/// One digest line naming the stored workflows that differ from the local checkout's, None when they match.
+pub fn drift_line(v: &Vault, slug: &str, cwd: &Path) -> Option<String> {
+    let dir = target_dir(v, slug, None, cwd).ok()?;
+    let drift: Vec<String> =
+        status(v, slug, &dir).ok()?.iter().filter(|s| s.state != State::Same).map(|s| format!("{} ({})", s.name, s.state.label())).collect();
+    if drift.is_empty() {
+        return None;
+    }
+    Some(format!("Workflows drift from the vault: {}, run `breadcrumb workflow sync`\n", drift.join(", ")))
+}

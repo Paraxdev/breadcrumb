@@ -411,6 +411,10 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         if !wfs.is_empty() {
             let names: Vec<String> = wfs.iter().map(|w| w.summary()).collect();
             writeln!(workflows, "Workflows: {}", names.join(", "))?;
+            let here = opts.cwd.clone().or_else(|| std::env::current_dir().ok());
+            if let Some(line) = here.and_then(|c| crate::workflow::drift_line(v, slug, &c)) {
+                workflows.push_str(&line);
+            }
         }
     }
     let scope = match project {
