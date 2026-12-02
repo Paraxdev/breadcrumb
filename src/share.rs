@@ -1,7 +1,7 @@
 //! A project's shared folder: `.breadcrumb/` at the root of its repo, committed with the code so everyone who works on
 //! the repo reads the same backlog, decisions and gotchas. The vault stays the store, the folder is a copy that both
-//! sides merge by note id, and the copy with the newer `updated` wins. Nothing here commits to the repo, the files go in
-//! with the change they belong to.
+//! sides merge by note id, and the copy with the newer `updated` wins. Only `share commit` commits to the repo, and only
+//! the folder, otherwise the files go in with the change they belong to.
 
 use crate::note::{Note, yaml_scalar_string};
 use crate::util::{atomic_write, path_str, read_text};
@@ -426,7 +426,7 @@ Install or update breadcrumb:
     Windows:      INSTALL_PS1
     macOS, Linux: INSTALL_SH
 
-By hand: `breadcrumb share pull`, `push`, `sync` (both) and `status`.
+By hand: `breadcrumb share pull`, `push`, `sync` (both), `status` and `commit` (push, then commit this folder alone).
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -535,4 +535,81 @@ pub fn auto_push(root: &Path, cwd: &Path) -> Option<Report> {
 
 pub fn status_text(pull: &Report, push: &Report) -> String {
     format!("{}{}", pull.text(), push.text())
+}
+
+pub const COMMIT_MSG: &str = "breadcrumb: shared notes";
+
+/// Files under `.breadcrumb/` that git shows as changed or new in the checkout `repo`, relative to it.
+pub fn uncommitted(repo: &Path) -> Vec<String> {
+    crate::git::ok(repo, &["status", "--porcelain", "-uall", "--", DIR])
+        .map(|s| s.lines().filter_map(|l| l.get(3..)).map(|p| p.trim().trim_matches('"').to_string()).filter(|p| !p.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// Every checkout of the repo `repo` is in, the main one and each linked worktree, that has uncommitted files in its
+/// `.breadcrumb/`, with those files.
+pub fn pending(repo: &Path) -> Vec<(PathBuf, Vec<String>)> {
+    let list = crate::git::ok(repo, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    let mut trees: Vec<PathBuf> = list.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).collect();
+    if trees.is_empty() {
+        trees.push(repo.to_path_buf());
+    }
+    trees.into_iter().filter(|t| manifest_path(t).is_file()).map(|t| (uncommitted(&t), t)).filter(|(f, _)| !f.is_empty()).map(|(f, t)| (t, f)).collect()
+}
+
+/// The lines `share status` adds: where shared notes wait for a commit, or that none do.
+pub fn pending_text(repo: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for (t, files) in pending(repo) {
+        let _ = writeln!(s, "uncommitted in {}/{DIR}: {} files, `breadcrumb share commit --repo {}` commits them", path_str(&t), files.len(), path_str(&t));
+        for f in files.iter().take(5) {
+            let _ = writeln!(s, "  {f}");
+        }
+        if files.len() > 5 {
+            let _ = writeln!(s, "  +{} more", files.len() - 5);
+        }
+    }
+    if s.is_empty() {
+        s.push_str("nothing uncommitted in any checkout's .breadcrumb\n");
+    }
+    s
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommitReport {
+    pub push: Report,
+    pub repo: String,
+    pub files: Vec<String>,
+    /// The new commit, None when the folder had nothing to commit.
+    pub commit: Option<String>,
+}
+
+impl CommitReport {
+    pub fn text(&self) -> String {
+        match &self.commit {
+            Some(c) => format!("{}committed {} files of {}/{DIR} as {c} \"{COMMIT_MSG}\", nothing else in the checkout", self.push.text(), self.files.len(), self.repo),
+            None => format!("{}nothing to commit in {}/{DIR}", self.push.text(), self.repo),
+        }
+    }
+}
+
+/// Pushes the vault's shared notes into the checkout `repo` and commits its `.breadcrumb/` alone, whatever else is
+/// staged there stays staged. The one command that commits to the repo, so an agent in a worktree lands its notes on
+/// its own branch instead of leaving them in the main checkout.
+pub fn commit(v: &Vault, repo: &Path) -> Result<CommitReport> {
+    let push = push(v, repo, &PushOpts::default())?;
+    let files = uncommitted(repo);
+    let mut r = CommitReport { push, repo: path_str(repo), files, commit: None };
+    if r.files.is_empty() {
+        return Ok(r);
+    }
+    crate::git::ok(repo, &["add", "-A", "--", DIR])?;
+    crate::git::ok(repo, &["commit", "-q", "-m", COMMIT_MSG, "--", DIR])?;
+    r.commit = crate::git::ok(repo, &["rev-parse", "--short", "HEAD"]).ok();
+    Ok(r)
+}
+
+pub fn commit_at(v: &Vault, repo: Option<&Path>, cwd: &Path) -> Result<CommitReport> {
+    commit(v, &repo_or_cwd(repo, cwd)?)
 }

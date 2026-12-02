@@ -877,6 +877,12 @@ pub enum ShareCmd {
         #[arg(long, value_name = "DIR")]
         repo: Option<PathBuf>,
     },
+    /// Push, then commit .breadcrumb alone in this checkout (a worktree commits on its own branch)
+    Commit {
+        /// Repo root (default: the git checkout of the current directory, a linked worktree is its own)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -2419,7 +2425,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 ShareCmd::Status { repo } => {
                     let (a, b) = crate::share::sync_at(&v, repo.as_deref(), &cwd, true)?;
-                    out.emit(crate::share::status_text(&a, &b), json!({"pull": a, "push": b}));
+                    let pending = crate::share::pending(Path::new(&a.repo));
+                    let text = format!("{}{}", crate::share::status_text(&a, &b), crate::share::pending_text(Path::new(&a.repo)));
+                    out.emit(text, json!({"pull": a, "push": b, "uncommitted": pending.iter().map(|(t, f)| json!({"checkout": path_str(t), "files": f})).collect::<Vec<_>>()}));
+                }
+                ShareCmd::Commit { repo } => {
+                    let r = crate::share::commit_at(&v, repo.as_deref(), &cwd)?;
+                    out.emit(r.text(), serde_json::to_value(&r)?);
                 }
             }
         }

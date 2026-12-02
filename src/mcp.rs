@@ -561,8 +561,9 @@ impl Server {
                     match s(a, "mode").as_deref().unwrap_or("status") {
                         "status" => {
                             let (x, y) = crate::share::sync_at(&v, repo.as_deref(), &cwd, true)?;
-                            Ok(crate::share::status_text(&x, &y))
+                            Ok(format!("{}{}", crate::share::status_text(&x, &y), crate::share::pending_text(Path::new(&x.repo))))
                         }
+                        "commit" => Ok(crate::share::commit_at(&v, repo.as_deref(), &cwd)?.text()),
                         "sync" => {
                             let (x, y) = crate::share::sync_at(&v, repo.as_deref(), &cwd, dry)?;
                             Ok(crate::share::status_text(&x, &y))
@@ -576,7 +577,7 @@ impl Server {
                             let r = crate::share::init(&v, s(a, "slug").as_deref(), repo.as_deref(), s(a, "auto").as_deref().unwrap_or("sync"), &cwd)?;
                             Ok(format!("{} {}/.breadcrumb for project {}\n{}", if r.created { "created" } else { "pushed into" }, r.repo, r.manifest.slug, r.push.text()))
                         }
-                        other => bail!("mode must be status, sync, pull, push or init, got '{other}'"),
+                        other => bail!("mode must be status, sync, pull, push, init or commit, got '{other}'"),
                     }
                 }
                 other => bail!("action must be list, link, config, usage or share, got '{other}'"),
@@ -926,7 +927,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("project.link", r#"{"action": "link", "slug": "myproj", "path": "D:/dev/myproj"}"#),
     ("project.config", r#"{"action": "config", "key": "digest_budget", "value": "6000"}"#),
     ("project.usage", r#"{"action": "usage", "days": 7}"#),
-    ("project.share", r#"{"action": "share", "mode": "status|sync|pull|push|init", "path": "D:/dev/myproj"}"#),
+    ("project.share", r#"{"action": "share", "mode": "status|sync|pull|push|init|commit", "path": "D:/dev/myproj"}"#),
     ("kinds", r#"{"define": {"name": "runbook", "fields": ["owner:string"]}}"#),
     ("workflow", r#"{"action": "list"}"#),
     ("workflow.save", r#"{"action": "save", "paths": ["flows/check.js"]}"#),
