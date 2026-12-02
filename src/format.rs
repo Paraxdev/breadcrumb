@@ -194,8 +194,28 @@ pub fn inbound_json(n: &Note, all: &[Note]) -> serde_json::Value {
     inbound(n, all).iter().map(|(rel, o)| serde_json::json!({"rel": rel, "id": o.id, "slug": o.slug(), "title": o.title})).collect()
 }
 
-pub fn search_text(r: &SearchResult, scope_label: &str) -> String {
+/// `project slug (name) paths: ..., remotes: ...` per project the query names.
+pub fn project_lines(r: &SearchResult) -> String {
     let mut s = String::new();
+    for p in &r.projects {
+        let _ = write!(s, "project {}", p.slug);
+        if p.name != p.slug {
+            let _ = write!(s, " ({})", p.name);
+        }
+        let mut parts = vec![];
+        if !p.paths.is_empty() {
+            parts.push(format!("paths: {}", p.paths.join(", ")));
+        }
+        if !p.remotes.is_empty() {
+            parts.push(format!("remotes: {}", p.remotes.join(", ")));
+        }
+        let _ = writeln!(s, "{}", if parts.is_empty() { " no paths or remotes".to_string() } else { format!(" {}", parts.join(" ")) });
+    }
+    s
+}
+
+pub fn search_text(r: &SearchResult, scope_label: &str) -> String {
+    let mut s = project_lines(r);
     if r.hits.is_empty() {
         let _ = writeln!(s, "no matches in {scope_label}");
         return s;
@@ -318,10 +338,11 @@ fn hit_flags(r: &SearchResult, h: &crate::search::Hit) -> String {
 }
 
 pub fn search_rows(r: &SearchResult, current: Option<&str>) -> String {
+    let mut s = project_lines(r);
     if r.hits.is_empty() {
-        return "no matches\n".into();
+        s.push_str("no matches\n");
+        return s;
     }
-    let mut s = String::new();
     for h in &r.hits {
         let _ = writeln!(s, "{}{}", row_marked(&h.note, &state_mark(&h.note), current, false), hit_flags(r, h));
         let snip = crate::util::one_line(&h.snippet);

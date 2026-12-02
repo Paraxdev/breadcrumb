@@ -1284,7 +1284,17 @@ pub fn search(v: &Vault, query: &str, scope: &Scope, f: &Filter) -> Result<Searc
     }
     r.hits.sort_by_key(|h| h.lapsed.is_some());
     r.hits.truncate(f.limit.unwrap_or(DEFAULT_SEARCH_LIMIT));
+    r.projects = named_projects(v, query);
     Ok(r)
+}
+
+/// Projects a query names by a word of their slug or name, whatever the scope, so a search for a project finds its code.
+pub fn named_projects(v: &Vault, query: &str) -> Vec<Project> {
+    let terms: Vec<String> = search::tokenize(query).into_iter().filter(|t| t.chars().count() >= 3).collect();
+    v.load_projects()
+        .into_iter()
+        .filter(|p| search::tokenize(&format!("{} {}", p.slug, p.name)).iter().any(|w| terms.contains(w)))
+        .collect()
 }
 
 pub use crate::digest::{ContextOpts, context, context_with};

@@ -42,6 +42,8 @@ pub struct SearchResult {
     pub fell_back_to_or: bool,
     /// Words in the query, to tell partial matches apart.
     pub terms: usize,
+    /// Projects whose slug or name the query names, so their paths show.
+    pub projects: Vec<crate::project::Project>,
 }
 
 pub fn tokenize(s: &str) -> Vec<String> {
@@ -234,7 +236,7 @@ fn recency(n: &Note) -> f64 {
 pub fn search(notes: Vec<Note>, q: &str) -> SearchResult {
     let query = parse_query(q);
     if query.terms.is_empty() && query.phrases.is_empty() {
-        return SearchResult { hits: vec![], total: 0, fell_back_to_or: false, terms: 0 };
+        return SearchResult { hits: vec![], total: 0, fell_back_to_or: false, terms: 0, projects: vec![] };
     }
     let mut hits = vec![];
     for n in notes {
@@ -284,5 +286,5 @@ pub fn search(notes: Vec<Note>, q: &str) -> SearchResult {
             .then(rank(b).partial_cmp(&rank(a)).unwrap_or(std::cmp::Ordering::Equal))
             .then(b.note.updated.cmp(&a.note.updated))
     });
-    SearchResult { total: hits.len(), fell_back_to_or: !hits.is_empty() && best < terms, hits, terms }
+    SearchResult { total: hits.len(), fell_back_to_or: !hits.is_empty() && best < terms, hits, terms, projects: vec![] }
 }

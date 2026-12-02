@@ -268,3 +268,26 @@ fn a_git_worktree_outside_the_project_folder_detects_as_the_main_checkout_projec
     ops::project_link(&v, "lane", &wt, None).unwrap();
     assert_eq!(v.detect_project(&wt.join("src")).as_deref(), Some("lane"), "the worktree's own binding wins");
 }
+
+#[test]
+fn search_names_a_project_whose_slug_or_name_it_mentions_with_its_paths() {
+    let (d, v) = common::vault();
+    let dir = d.path().join("crumbsrc");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ds = dir.to_str().unwrap().to_string();
+    ops::project_add(&v, "breadcrumb", Some("Breadcrumb memory"), None, std::slice::from_ref(&ds)).unwrap();
+    ops::project_add(&v, "neocad", None, None, &[]).unwrap();
+    common::add(&v, "Handoff about a repo", "note", Some("neocad"), &[]);
+
+    let r = ops::search(&v, "breadcrumb repo source", &ops::Scope::All, &Default::default()).unwrap();
+    assert_eq!(r.projects.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>(), ["breadcrumb"]);
+    let text = breadcrumb::format::search_text(&r, "all");
+    assert!(text.starts_with(&format!("project breadcrumb (Breadcrumb memory) paths: {}\n", ds.replace('\\', "/"))), "{text}");
+    assert!(breadcrumb::format::search_rows(&r, None).starts_with("project breadcrumb"));
+
+    let r = ops::search(&v, "memory", &ops::Scope::All, &Default::default()).unwrap();
+    assert_eq!(r.projects.len(), 1, "the name counts too");
+    let r = ops::search(&v, "repo", &ops::Scope::All, &Default::default()).unwrap();
+    assert!(r.projects.is_empty());
+    assert!(!breadcrumb::format::search_text(&r, "all").contains("project "), "no project line without a match");
+}
