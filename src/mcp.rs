@@ -513,8 +513,9 @@ impl Server {
             "backlog" => match s(a, "view").as_deref().unwrap_or("board") {
                 "board" => {
                     let sc = self.scope(&v, a)?;
-                    let cols = backlog::board(&v, &sc, &BoardFilter { kind: s(a, "kind"), assignee: s(a, "assignee"), include_closed: b(a, "include_closed") })?;
-                    Ok(backlog::board_compact(&cols))
+                    let f = BoardFilter { kind: s(a, "kind"), assignee: s(a, "assignee"), include_closed: b(a, "include_closed") };
+                    let cols = backlog::board(&v, &sc, &f)?;
+                    Ok(backlog::filtered_empty(&v, &sc, &f, &cols)?.unwrap_or_else(|| backlog::board_compact(&cols)))
                 }
                 "review" => {
                     let sc = self.scope(&v, a)?;

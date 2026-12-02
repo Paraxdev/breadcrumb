@@ -703,6 +703,21 @@ pub struct BoardFilter {
     pub include_closed: bool,
 }
 
+impl BoardFilter {
+    /// `kind` may list several kinds, and a plural like bugs reads as bug.
+    pub fn kind_ok(&self, kind: &str) -> bool {
+        let Some(want) = &self.kind else { return true };
+        want.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()).any(|w| {
+            let w = w.to_ascii_lowercase();
+            kind.eq_ignore_ascii_case(&w) || w.strip_suffix('s').is_some_and(|x| KINDS.contains(&x) && kind.eq_ignore_ascii_case(x))
+        })
+    }
+
+    fn narrows(&self) -> bool {
+        self.kind.is_some() || self.assignee.is_some()
+    }
+}
+
 /// Backlog items in scope, active status only. Returns all notes too so links outside the scope still resolve.
 fn scoped_items(v: &Vault, scope: &Scope) -> Result<(Vec<Note>, Vec<String>)> {
     let all = v.load_notes();
@@ -719,7 +734,7 @@ fn waiting_items(all: &[Note], ids: &HashSet<&str>, f: &BoardFilter, idx: &Index
     let mut items: Vec<&Note> = all
         .iter()
         .filter(|n| ids.contains(n.id.as_str()) && crate::question::locked(n))
-        .filter(|n| f.kind.as_ref().is_none_or(|k| n.kind.eq_ignore_ascii_case(k)))
+        .filter(|n| f.kind_ok(&n.kind))
         .filter(|n| f.assignee.as_ref().is_none_or(|a| is_holder(n, a)))
         .collect();
     sort_items(&mut items);
@@ -738,7 +753,7 @@ pub fn board(v: &Vault, scope: &Scope, f: &BoardFilter) -> Result<Vec<Column>> {
         let mut items: Vec<&Note> = all
             .iter()
             .filter(|n| ids.contains(n.id.as_str()) && state(n) == st && !crate::question::locked(n) && being_built(n).is_none())
-            .filter(|n| f.kind.as_ref().is_none_or(|k| n.kind.eq_ignore_ascii_case(k)))
+            .filter(|n| f.kind_ok(&n.kind))
             .filter(|n| f.assignee.as_ref().is_none_or(|a| is_holder(n, a)))
             .collect();
         sort_items(&mut items);
@@ -747,7 +762,7 @@ pub fn board(v: &Vault, scope: &Scope, f: &BoardFilter) -> Result<Vec<Column>> {
             let mut built: Vec<&Note> = all
                 .iter()
                 .filter(|n| ids.contains(n.id.as_str()) && being_built(n).is_some() && !crate::question::locked(n))
-                .filter(|n| f.kind.as_ref().is_none_or(|k| n.kind.eq_ignore_ascii_case(k)))
+                .filter(|n| f.kind_ok(&n.kind))
                 .filter(|n| f.assignee.as_ref().is_none_or(|a| is_holder(n, a)))
                 .collect();
             sort_items(&mut built);
@@ -758,6 +773,19 @@ pub fn board(v: &Vault, scope: &Scope, f: &BoardFilter) -> Result<Vec<Column>> {
         }
     }
     Ok(cols)
+}
+
+/// Why a filtered board came back empty, when the unfiltered one is not.
+pub fn filtered_empty(v: &Vault, scope: &Scope, f: &BoardFilter, cols: &[Column]) -> Result<Option<String>> {
+    if !f.narrows() || cols.iter().any(|c| !c.items.is_empty()) {
+        return Ok(None);
+    }
+    let open: usize = board(v, scope, &BoardFilter { include_closed: f.include_closed, ..Default::default() })?.iter().map(|c| c.items.len()).sum();
+    if open == 0 {
+        return Ok(None);
+    }
+    let by: Vec<String> = [f.kind.as_ref().map(|k| format!("kind {k}")), f.assignee.as_ref().map(|a| format!("assignee {a}"))].into_iter().flatten().collect();
+    Ok(Some(format!("No items match {}, the board has {open} without that filter (kinds: {})\n", by.join(" and "), KINDS.join(", "))))
 }
 
 pub fn board_text(cols: &[Column], scope_label: &str) -> String {
