@@ -596,6 +596,9 @@ pub enum Cmd {
     Ack {
         /// Item id or slug
         id: String,
+        /// Not yours: take the answer off the digest, it stays unseen for whoever claims the item
+        #[arg(long)]
+        defer: bool,
         /// Who did it, for the history (default: this session)
         #[arg(long)]
         by: Option<String>,
@@ -2178,6 +2181,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     out.emit(format!("answered {}: {}", question::qid(&n, &q), q.answer_text()), n.to_json());
                 }
                 None => return answer_walk(&out, &v, &scope, &cwd, &by),
+            }
+        }
+        Cmd::Ack { id, defer: true, by, .. } => {
+            let by = backlog::session_name(by.as_deref()).unwrap_or_else(|| backlog::DEFAULT_ACTOR.to_string());
+            match question::defer(&open()?, &id, &by)? {
+                Some(n) => out.emit(format!("deferred the answers on {}, off the digest until a session claims it", backlog::item_summary(&n)), n.to_json()),
+                None => out.emit(format!("{id} has no answer to defer"), Json::Null),
             }
         }
         Cmd::Ack { id, by, .. } => {

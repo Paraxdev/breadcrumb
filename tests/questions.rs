@@ -247,3 +247,34 @@ fn the_question_tool_asks_lists_answers_and_acks() {
     assert!(call(&srv, json!({"action": "ack", "id": a})).contains("acknowledged"));
     assert_eq!(call(&srv, json!({})), "no open questions");
 }
+
+#[test]
+fn a_deferred_answer_leaves_the_digest_and_waits_for_the_claimer() {
+    let (_d, v) = common::vault();
+    let a = queued(&v, "Palette");
+    let qid = ask(&v, &a, "Which colour?", false, false);
+    question::answer(&v, &qid, &[2], None, "user", false).unwrap();
+    assert!(ops::context(&v, Some("app"), 15).unwrap().contains(question::DEFER_HINT));
+
+    assert!(question::defer(&v, &a, "other").unwrap().is_some());
+    assert!(question::defer(&v, &a, "other").unwrap().is_none());
+    let ctx = ops::context(&v, Some("app"), 15).unwrap();
+    assert!(!ctx.contains("answer arrived"), "{ctx}");
+    let (n, notice) = backlog::next_notice(&v, &app(), None, None, None).unwrap().unwrap();
+    assert_eq!(n.id, a, "a deferred answer still puts its item first");
+    assert!(notice.contains("answer arrived on"), "{notice}");
+
+    question::answer(&v, &qid, &[3], None, "user", true).unwrap();
+    assert!(ops::context(&v, Some("app"), 15).unwrap().contains("answer arrived"), "a new answer comes back");
+}
+
+#[test]
+fn an_answer_on_an_item_another_session_holds_stays_off_this_digest() {
+    let (_d, v) = common::vault();
+    let a = queued(&v, "Palette");
+    backlog::claim(&v, &a, "someone-else", false).unwrap();
+    let qid = ask(&v, &a, "Which colour?", false, false);
+    question::answer(&v, &qid, &[2], None, "user", false).unwrap();
+    let ctx = ops::context(&v, Some("app"), 15).unwrap();
+    assert!(!ctx.contains("answer arrived"), "{ctx}");
+}

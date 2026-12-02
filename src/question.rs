@@ -54,6 +54,9 @@ pub struct Question {
     /// False until an agent acknowledges the answer.
     #[serde(default)]
     pub seen: bool,
+    /// Left for whoever takes the item: off the digest, still unseen for `next` and claims.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
 }
 
 impl Question {
@@ -221,6 +224,7 @@ pub fn ask(v: &Vault, req: AskReq) -> Result<(Note, Question)> {
         by: by.clone(),
         answer: None,
         seen: false,
+        deferred: false,
     };
     qs.push(q.clone());
     store(&mut n, &qs);
@@ -298,6 +302,7 @@ pub fn answer(v: &Vault, target: &str, choices: &[usize], text: Option<&str>, by
     let by = if by.trim().is_empty() { backlog::DEFAULT_ACTOR } else { by.trim() };
     q.answer = Some(Answer { picked, text, at: fmt_time(&now()), by: by.to_string() });
     q.seen = false;
+    q.deferred = false;
     let q = q.clone();
     store(&mut n, &qs);
     let what = if was { "answer replaced" } else { "answered" };
@@ -337,6 +342,25 @@ pub fn ack_in(n: &mut Note, by: &str) -> bool {
     true
 }
 
+/// Takes the unseen answers off the digest until a session claims the item, which acknowledges them.
+pub fn defer(v: &Vault, id: &str, by: &str) -> Result<Option<Note>> {
+    let _g = v.lock()?;
+    let mut n = get_item(v, strip_qnum(id))?;
+    let mut qs = questions(&n);
+    let mut hit = vec![];
+    for q in qs.iter_mut().filter(|q| q.unseen() && !q.deferred) {
+        q.deferred = true;
+        hit.push(q.q.to_string());
+    }
+    if hit.is_empty() {
+        return Ok(None);
+    }
+    store(&mut n, &qs);
+    n.body = backlog::append_history(&n.body, &event_line(&format!("answer {} deferred to whoever takes the item", hit.join(", ")), by));
+    save(v, &mut n, "defer")?;
+    Ok(Some(n))
+}
+
 pub fn ack(v: &Vault, id: &str, by: &str) -> Result<Option<Note>> {
     let _g = v.lock()?;
     let mut n = get_item(v, strip_qnum(id))?;
@@ -358,7 +382,7 @@ pub fn notice(n: &Note) -> String {
         let _ = writeln!(s, "answer arrived on {}: {} -> {}", qid(n, q), q.text, q.answer_text());
     }
     if !unseen.is_empty() {
-        let _ = writeln!(s, "item is [{}], {}. Claim the item or `ack` it to clear the flag.", state(n), hint(n));
+        let _ = writeln!(s, "item is [{}], {}. Claim the item or `ack` it to clear the flag, `ack --defer` leaves it to whoever claims it.", state(n), hint(n));
     }
     s
 }
@@ -412,6 +436,8 @@ pub fn open_in(notes: &[Note]) -> Vec<(Note, Question)> {
     out
 }
 
+pub const DEFER_HINT: &str = "Not yours? `crumb ack <id> --defer`";
+
 /// Digest lines: unseen answers first, then open questions, each capped at a few lines.
 pub fn digest_lines(items: &[&Note]) -> String {
     lines(items, true)
@@ -425,8 +451,11 @@ pub fn answered_lines(items: &[&Note]) -> String {
 fn lines(items: &[&Note], waiting: bool) -> String {
     let mut ans = vec![];
     let mut open = vec![];
+    let me = backlog::session_name(None);
     for n in items.iter().filter(|n| !n.is_archived()) {
-        let pending: Vec<u32> = pending(n).map(|q| q.q).collect();
+        // An answer on an item another session holds is that session's to act on.
+        let theirs = backlog::held_by_other(n, me.as_deref()).is_some();
+        let pending: Vec<u32> = if theirs { vec![] } else { pending(n).filter(|q| !q.deferred).map(|q| q.q).collect() };
         for q in questions(n) {
             if pending.contains(&q.q) {
                 let hint = if built(n) { "built, adjust" } else { "not built, build with it" };
@@ -439,12 +468,16 @@ fn lines(items: &[&Note], waiting: bool) -> String {
         }
     }
     let mut s = String::new();
-    for list in [ans, open] {
+    let answers = !ans.is_empty();
+    for (i, list) in [ans, open].into_iter().enumerate() {
         for l in list.iter().take(DIGEST_LINES) {
             let _ = writeln!(s, "{l}");
         }
         if list.len() > DIGEST_LINES {
             let _ = writeln!(s, "+{} more, see `breadcrumb questions`", list.len() - DIGEST_LINES);
+        }
+        if i == 0 && answers {
+            let _ = writeln!(s, "{DEFER_HINT}");
         }
     }
     s
