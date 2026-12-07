@@ -658,8 +658,7 @@ fn local_is_newer(w: &Workflow, local: &Path) -> bool {
 pub fn sync(v: &Vault, slug: Option<&str>, dir: &Path, force: bool, commit: bool, cwd: &Path) -> Result<SyncReport> {
     let local_dir = dir.join(LOCAL_DIR);
     let key = sync_key(slug.unwrap_or("global"), &local_dir);
-    let mut all_bases = load_bases(v);
-    let mut bases = all_bases.remove(&key).unwrap_or_default();
+    let mut bases = load_bases(v).remove(&key).unwrap_or_default();
     let stored = stored(v, slug);
     let mut names: Vec<String> = stored.iter().map(|w| w.name.clone()).collect();
     if slug.is_some() {
@@ -718,8 +717,12 @@ pub fn sync(v: &Vault, slug: Option<&str>, dir: &Path, force: bool, commit: bool
     if !to_vault.is_empty() {
         save(v, &to_vault, slug, slug.is_none(), cwd)?;
     }
-    all_bases.insert(key, bases);
-    atomic_write(&sync_state_path(v), serde_json::to_string_pretty(&all_bases)?.as_bytes())?;
+    {
+        let _g = v.lock()?;
+        let mut all_bases = load_bases(v);
+        all_bases.insert(key, bases);
+        atomic_write(&sync_state_path(v), serde_json::to_string_pretty(&all_bases)?.as_bytes())?;
+    }
     if commit && !to_local.is_empty() {
         commit_local(dir, &to_local, &mut rep)?;
     }
