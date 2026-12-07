@@ -426,6 +426,9 @@ pub struct InstallReport {
     pub global: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    /// Scripts that name absolute paths missing on this machine, as (name, paths).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_paths: Vec<(String, Vec<String>)>,
 }
 
 pub fn install(v: &Vault, slug: Option<&str>, dir: &Path, force: bool) -> Result<InstallReport> {
@@ -442,6 +445,10 @@ pub fn install(v: &Vault, slug: Option<&str>, dir: &Path, force: bool) -> Result
     }
     for w in ws {
         let content = read_text(&w.path)?;
+        let missing = crate::util::missing_abs_paths(&content);
+        if !missing.is_empty() {
+            rep.missing_paths.push((w.name.clone(), missing));
+        }
         let dest = local_dir.join(format!("{}.js", w.name));
         match std::fs::read_to_string(&dest) {
             Ok(old) if same_text(&old, &content) => rep.unchanged.push(w.name),
@@ -479,6 +486,9 @@ pub fn install_text(r: &InstallReport) -> String {
     }
     if let Some(by) = &r.ignored_by {
         let _ = writeln!(out, "note: git ignores them here ({by}), keep them out of the repo's commits (no `git add -f`), the vault carries them to other PCs");
+    }
+    for (name, paths) in &r.missing_paths {
+        let _ = writeln!(out, "warning: {name} names paths missing on this machine ({}), fix them in the script or its args before a run", crate::util::paths_brief(paths));
     }
     out
 }
