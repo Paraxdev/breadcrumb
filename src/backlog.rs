@@ -167,6 +167,8 @@ pub fn assignee(n: &Note) -> Option<String> {
 pub const CLAIMED_KEY: &str = "claimed";
 /// Who moved the item to review, the reviewer has to be someone else when agents review.
 pub const BUILT_BY_KEY: &str = "built_by";
+/// The Claude Code session that moved an item to review, so a reviewer in that same session is known whatever name it gives.
+pub const BUILT_SESSION_KEY: &str = "built_session";
 /// The pieces of an item that green land reads landed so far, one line each with its commit and run.
 pub const PIECES_KEY: &str = "pieces";
 pub const RELEASE_NOTE_KEY: &str = "release_note";
@@ -1589,8 +1591,9 @@ fn user_step_forms(steps: &[String]) -> (Vec<String>, Vec<String>) {
 
 /// Who ticked each step on a pass, kept as `{step, by, on}` rows so `review` can name them.
 const CHECKED_BY_KEY: &str = "checked_by";
+const SAME_SESSION_KEY: &str = "same_session";
 
-fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str, evidence: Option<&str>, files: &[(String, String)]) {
+fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str, evidence: Option<&str>, files: &[(String, String)], same_session: bool) {
     let still: Vec<usize> = unmet_numbered(n).into_iter().map(|(i, _)| i).collect();
     let ticked: Vec<String> = open_before.iter().filter(|(i, _)| !still.contains(i)).map(|(_, c)| criterion_text(c).to_string()).collect();
     if ticked.is_empty() {
@@ -1608,6 +1611,9 @@ fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str, eviden
         m.insert("on".into(), Value::String(on.clone()));
         if let Some(e) = evidence {
             m.insert("evidence".into(), Value::String(e.to_string()));
+        }
+        if same_session {
+            m.insert(SAME_SESSION_KEY.into(), Value::Bool(true));
         }
         if !files.is_empty() {
             let fs: Vec<Value> = files
@@ -1648,7 +1654,8 @@ pub fn checked_steps(n: &Note) -> Vec<CheckedStep> {
                 Some(Value::Sequence(fs)) => fs.iter().filter_map(|f| f.get("path").and_then(yaml_scalar_string)).collect(),
                 _ => vec![],
             };
-            Some(CheckedStep { position: i + 1, step, by: row.get("by").and_then(yaml_scalar_string).unwrap_or_default(), evidence: row.get("evidence").and_then(yaml_scalar_string), files })
+            let same_session = row.get(SAME_SESSION_KEY).and_then(Value::as_bool).unwrap_or(false);
+            Some(CheckedStep { position: i + 1, step, by: row.get("by").and_then(yaml_scalar_string).unwrap_or_default(), evidence: row.get("evidence").and_then(yaml_scalar_string), files, same_session })
         })
         .collect()
 }
@@ -1662,6 +1669,9 @@ pub struct CheckedStep {
     pub evidence: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Ticked from the Claude Code session that moved the item to review.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_session: bool,
 }
 
 impl CheckedStep {
@@ -1675,7 +1685,8 @@ impl CheckedStep {
             said.push(format!("files {}", self.files.join(" ")));
         }
         let said = if said.is_empty() { String::new() } else { format!(": {}", said.join(", ")) };
-        format!("{}. {} (by {}{said})", self.position, self.step, self.by)
+        let same = if self.same_session { ", same session as builder" } else { "" };
+        format!("{}. {} (by {}{same}{said})", self.position, self.step, self.by)
     }
 }
 
@@ -1707,17 +1718,32 @@ pub fn review_steps(n: &Note) -> Vec<String> {
 
 /// When agents review, the one who built an item cannot pass or fail it: a builder checking its own work finds what it
 /// meant to build. A subagent of the same session counts as another reviewer when it names itself with `by`.
-fn check_reviewer(n: &Note, by: Option<&str>) -> Result<()> {
-    let Some(me) = session_name(by) else { return Ok(()) };
+/// Refuses the builder, and a reviewer in the builder's own Claude Code session that ticks a gate step under another
+/// name, unless BREADCRUMB_SESSION names it as a different agent. Returns whether the reviewer shares the builder's
+/// session, which the pass records.
+fn check_reviewer(n: &Note, by: Option<&str>, ticks_gate: Option<usize>) -> Result<bool> {
+    let Some(me) = session_name(by) else { return Ok(false) };
     let builder = str_field(n, BUILT_BY_KEY).or_else(|| assignee(n));
-    if builder.is_some_and(|b| crate::session::same_holder(&b, &me)) {
+    if builder.as_deref().is_some_and(|b| crate::session::same_holder(b, &me)) {
         bail!(
             "{} was built by {me}, and agents review here (review_by = agent), so another session checks it, or a reviewer subagent of this session with `breadcrumb review pass {} --by {me}/reviewer --evidence \"what you ran and saw\"` (MCP by \"reviewer\" and evidence)",
             n.id,
             n.id
         );
     }
-    Ok(())
+    let same_session = crate::session::current().is_some_and(|c| str_field(n, BUILT_SESSION_KEY).as_deref() == Some(c.as_str()));
+    let own_agent = std::env::var(SESSION_ENV).ok().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).is_some_and(|a| builder.as_deref().is_none_or(|b| !crate::session::same_holder(b, &a)));
+    if same_session
+        && !own_agent
+        && let Some(g) = ticks_gate
+    {
+        bail!(
+            "step {g} of {} is a review_gate step and this session moved it to review (built by {}), another --by name in the same session is not another reviewer: a different session ticks it, or a workflow agent run with its own BREADCRUMB_SESSION",
+            n.id,
+            builder.as_deref().unwrap_or("this session")
+        );
+    }
+    Ok(same_session)
 }
 
 /// `hint` says whether to name what review still lacks: on the way in, and later only when a call added some of it.
@@ -1987,8 +2013,13 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
         bail!("only the user reviews as user, on the Review page of `breadcrumb serve` or in a terminal of their own (no CLAUDE_CODE_SESSION_ID or BREADCRUMB_SESSION set), a session gives its own name with --by (MCP by) and its evidence");
     }
     let agent_check = agents && !req.by_user;
+    let ticks_gate = match &req.check {
+        Some(Check::Some(ix)) if req.verdict == Some(Verdict::Pass) => open_gate_steps(&n).into_iter().map(|(g, _)| g).find(|g| ix.contains(g)),
+        _ => None,
+    };
+    let mut same_session = false;
     if agent_check {
-        check_reviewer(&n, req.by.as_deref())?;
+        same_session = check_reviewer(&n, req.by.as_deref(), ticks_gate)?;
         if req.verdict == Some(Verdict::Pass) && evidence.is_none() {
             bail!("agents review here (review_by = agent), a pass needs evidence: `breadcrumb review pass {} --by <name> --evidence \"what you ran and what you saw\"` (MCP move with verdict pass, by and evidence)", n.id);
         }
@@ -2104,7 +2135,7 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
     }
     if req.verdict == Some(Verdict::Pass) {
         let by = if req.by_user && req.by.is_none() { DEFAULT_ACTOR.to_string() } else { session_name(req.by.as_deref()).unwrap_or_else(|| DEFAULT_ACTOR.to_string()) };
-        record_checks(&mut n, &open_before, &by, evidence.as_deref(), &files);
+        record_checks(&mut n, &open_before, &by, evidence.as_deref(), &files, same_session);
     }
     if let Some(t) = &note {
         n.body = insert_before_history(&n.body, &format!("{}\n{t}", crate::session::append_head()));
@@ -2118,6 +2149,12 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
             }
             None => {
                 n.unset_field(BUILT_BY_KEY);
+            }
+        }
+        match crate::session::current().filter(|_| req.built_by.is_none()) {
+            Some(s) => n.set_field(BUILT_SESSION_KEY, Value::String(s)),
+            None => {
+                n.unset_field(BUILT_SESSION_KEY);
             }
         }
     }
