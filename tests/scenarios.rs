@@ -121,3 +121,39 @@ fn a_done_item_whose_branch_git_shows_merged_no_longer_counts_as_on_a_branch() {
     let (_, out, _) = crumb(&v, &["context", "-p", "app"]);
     assert!(out.contains("done 3 (1 on a branch, not merged)"), "a merged branch, kept or deleted, no longer counts: {out}");
 }
+
+#[test]
+fn release_by_assignee_needs_force_while_a_claim_is_fresh() {
+    let (_d, v) = common::vault();
+    let a = common::add(&v, "First", "task", Some("app"), &[]);
+    backlog::claim(&v, &a.id, "lane-a", false).unwrap();
+    let (ok, out, err) = crumb(&v, &["release", "--assignee", "lane-a"]);
+    assert!(!ok && err.contains("live or recent claim") && err.contains("--force"), "{out}{err}");
+    assert_eq!(backlog::assignee(&v.get(&a.id).unwrap()).as_deref(), Some("lane-a"));
+    let (ok, out, err) = crumb(&v, &["release", "--assignee", "lane-a", "--force"]);
+    assert!(ok, "{out}{err}");
+    assert!(backlog::assignee(&v.get(&a.id).unwrap()).is_none());
+}
+
+#[test]
+fn next_skips_a_container_with_open_children_and_hands_out_the_child() {
+    let (_d, v) = common::vault();
+    let epic = common::add(&v, "Loader epic", "task", Some("app"), &[("state", "queued"), ("priority", "p0")]);
+    let child = common::add(&v, "Loader step one", "task", Some("app"), &[("state", "queued"), ("priority", "p3"), ("parent", epic.id.as_str())]);
+    let (ok, out, err) = crumb(&v, &["next", "-p", "app"]);
+    assert!(ok && out.contains(&child.id) && !out.contains(&epic.id), "{out}{err}");
+    let (ok, out, err) = crumb(&v, &["next", "--claim", "--by", "me", "-p", "app"]);
+    assert!(ok && out.contains(&child.id), "{out}{err}");
+    backlog::move_item(&v, &child.id, MoveReq { state: "done".into(), by_user: true, ..Default::default() }).unwrap();
+    let (ok, out, err) = crumb(&v, &["next", "-p", "app"]);
+    assert!(ok && out.contains(&epic.id), "once its children are closed the container is work again: {out}{err}");
+}
+
+#[test]
+fn append_by_names_the_writer_in_the_stamp() {
+    let (_d, v) = common::vault();
+    let a = common::add(&v, "Notes", "note", Some("app"), &[]);
+    let (ok, out, err) = crumb(&v, &["append", &a.id, "Found the cause.", "--by", "lane-a"]);
+    assert!(ok && out.contains("as lane-a"), "{out}{err}");
+    assert!(v.get(&a.id).unwrap().body.lines().any(|l| l.ends_with(" lane-a:")));
+}

@@ -453,6 +453,8 @@ pub(crate) fn add_held(v: &Vault, req: AddReq) -> Result<(Note, Option<String>)>
     crate::session::stamp_new(&mut note);
     if note.kind == HANDOFF {
         crate::lifecycle::stamp_writer_name(&mut note);
+    } else if let Some(name) = crate::session::agent_env() {
+        note.set_field(crate::lifecycle::WRITTEN_AS_KEY, Value::String(name));
     }
     k.validate(&mut note.extra)?;
     if note.kind == crate::map::MAP {

@@ -256,7 +256,8 @@ impl Server {
 
     pub fn call_tool(&self, name: &str, a: &Map<String, Value>) -> Result<String> {
         let (a, notes) = self.top_level_fields(name, a);
-        let out = self.run_tool(name, &a)?;
+        let writer = if matches!(name, "add" | "update" | "append") { s(&a, "by") } else { None };
+        let out = crate::session::as_writer(writer.as_deref(), || self.run_tool(name, &a))?;
         Ok(notes.iter().fold(out, |o, m| format!("{o}\n{m}")))
     }
 
@@ -510,7 +511,7 @@ impl Server {
             "claim" if b(a, "release") && s(a, "assignee").is_some() => {
                 let by = backlog::session_name(s(a, "by").as_deref()).unwrap_or_else(|| backlog::DEFAULT_ACTOR.into());
                 let who = req_s(a, "assignee")?;
-                let opts = backlog::ReleaseOpts { force: true, keep_state: b(a, "keep_state"), note: s(a, "note") };
+                let opts = backlog::ReleaseOpts { force: b(a, "force"), keep_state: b(a, "keep_state"), note: s(a, "note") };
                 let done = backlog::release_held_by(&v, &who, &by, &opts)?;
                 Ok(if done.is_empty() { format!("{who} holds no open items") } else { done.iter().map(backlog::Released::text).collect::<Vec<_>>().join("\n") })
             }
@@ -949,7 +950,8 @@ fn with(mut a: Value, b: Value) -> Value {
 /// Arguments tools take that tools/list leaves out to stay small, besides cwd, project and global, which every tool
 /// takes.
 const UNLISTED: &[(&str, &str)] = &[
-    ("add", "summary expires said said_on release_note source"),
+    ("add", "summary expires said said_on release_note source by"),
+    ("append", "by"),
     ("update", "summary expires said said_on add_tags remove_tags by"),
     ("list", "state track"),
     ("search", "status where sort since others state track"),

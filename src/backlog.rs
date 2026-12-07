@@ -463,13 +463,29 @@ fn release_in(v: &Vault, n: &mut Note, holder: &str, by: &str, opts: &ReleaseOpt
     true
 }
 
-/// Releases every open item `who` holds, in one vault commit, for an orchestrator whose agent died.
+/// Releases every open item `who` holds, in one vault commit, for an orchestrator whose agent died. A claim that still
+/// keeps others away (live, or written to within the grace period) needs `force`, as `release` of one item does.
 pub fn release_held_by(v: &Vault, who: &str, by: &str, opts: &ReleaseOpts) -> Result<Vec<Released>> {
     let by = actor(Some(by));
     let _g = v.lock()?;
     let mut out = vec![];
-    for mut n in v.load_notes().into_iter().filter(|n| is_item(n) && !is_closed(&state(n)) && !n.is_archived()) {
-        let Some(holder) = assignee(&n).filter(|a| crate::session::same_holder(a, who) || a.eq_ignore_ascii_case(who.trim())) else { continue };
+    let held: Vec<(Note, String)> = v
+        .load_notes()
+        .into_iter()
+        .filter(|n| is_item(n) && !is_closed(&state(n)) && !n.is_archived())
+        .filter_map(|n| assignee(&n).filter(|a| crate::session::same_holder(a, who) || a.eq_ignore_ascii_case(who.trim())).map(|a| (n, a)))
+        .collect();
+    let fresh: Vec<&str> = held.iter().filter(|(n, _)| held_by_other(n, Some(&by)).is_some()).map(|(n, _)| n.id.as_str()).collect();
+    if !fresh.is_empty() && !opts.force {
+        bail!(
+            "{} holds {} with a live or recent claim ({}), `breadcrumb release --assignee {} --force` (MCP force) frees them anyway",
+            who.trim(),
+            if fresh.len() == 1 { "1 item".to_string() } else { format!("{} items", fresh.len()) },
+            fresh.join(", "),
+            who.trim()
+        );
+    }
+    for (mut n, holder) in held {
         let requeued = release_in(v, &mut n, &holder, &by, opts);
         crate::session::stamp_write(&mut n);
         n.updated = now();
@@ -657,6 +673,11 @@ impl<'a> Index<'a> {
 
     pub fn is_blocked(&self, n: &Note) -> bool {
         !self.open_blockers(n).is_empty()
+    }
+
+    /// A container: an item with a child that is still open, whose work is its children's.
+    pub fn has_open_children(&self, id: &str) -> bool {
+        self.children(id).iter().any(|c| is_item(c) && !is_closed(&state(c)))
     }
 
     pub fn children(&self, id: &str) -> Vec<&'a Note> {
@@ -1087,6 +1108,7 @@ pub fn next_notice(v: &Vault, scope: &Scope, assignee_filter: Option<&str>, clai
         .iter()
         .filter(|n| ids.contains(n.id.as_str()) && !crate::question::locked(n))
         .filter(|n| (crate::question::answered_unseen(n) && state(n) != "rejected" || state(n) == "queued" || abandoned(n)) && !idx.is_blocked(n))
+        .filter(|n| !idx.has_open_children(&n.id))
         .filter(|n| match (assignee_filter, assignee(n)) {
             (Some(want), Some(_)) => is_holder(n, want),
             _ => true,

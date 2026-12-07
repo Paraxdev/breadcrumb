@@ -110,7 +110,9 @@ fn the_flags_a_sibling_command_takes_work_too() {
     ok(&v, &["update", &id, "--priority", "low"]);
     assert_eq!(backlog::priority(&v.get(&id).unwrap()), "p3");
     let (out, _) = ok(&v, &["add", "Done by someone", "-k", "task", "-p", "app", "--by", "lead", "--state", "queued"]);
-    assert!(out.contains("--by was ignored"), "{out}");
+    assert!(!out.contains("ignored"), "{out}");
+    let by_lead = v.load_notes().into_iter().find(|n| n.title == "Done by someone").unwrap();
+    assert_eq!(by_lead.field("written_as").and_then(breadcrumb::note::yaml_scalar_string).as_deref(), Some("lead"));
     let note = common::add(&v, "Pin me", "note", Some("app"), &[]).id;
     ok(&v, &["pin", &note]);
     assert!(v.get(&note).unwrap().pinned);

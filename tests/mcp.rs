@@ -313,3 +313,16 @@ fn mcp_move_names_user_steps_left_after_an_agent_pass_and_replaced_steps() {
     assert!(text(&out[2]).contains("stays in review for the user's steps: 2. user: install it") && text(&out[2]).contains("--by user"), "{}", text(&out[2]));
     assert_eq!(breadcrumb::backlog::state(&v.get(&a.id).unwrap()), "review");
 }
+
+#[test]
+fn add_and_append_take_by_to_name_the_writer() {
+    let (d, v) = common::vault();
+    let srv = Server { vault_root: v.root.clone(), cwd: d.path().to_path_buf() };
+    let out = run(&srv, &[call(1, "add", json!({"title": "Parser lane notes", "kind": "note", "global": true, "by": "lane-a"}))], &[]);
+    let n = v.load_notes().into_iter().find(|n| n.title == "Parser lane notes").unwrap_or_else(|| panic!("{out:?}"));
+    assert_eq!(n.field("written_as").and_then(breadcrumb::note::yaml_scalar_string).as_deref(), Some("lane-a"));
+    run(&srv, &[call(2, "append", json!({"id": n.id, "text": "Second pass done.", "by": "lane-b"}))], &[]);
+    let body = v.get(&n.id).unwrap().body;
+    assert!(body.lines().any(|l| l.ends_with(" lane-b:")), "the stamp names the writer: {body}");
+    assert!(breadcrumb::session::agent_env().is_none(), "the name holds for that one call only");
+}
