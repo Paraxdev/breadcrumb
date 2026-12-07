@@ -589,8 +589,12 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         live.extend(lifecycle::live_handoffs(&notes, None, &lapsed).into_iter().filter(|h| mentioned(h)));
     }
     let marks = lifecycle::handoff_marks(&live, &all);
-    let me: Vec<String> = [crate::session::agent_env(), crate::session::current()].into_iter().flatten().collect();
-    let mine = |h: &Note| me.iter().any(|me| lifecycle::held_or_written_by(h, me));
+    let (named, id) = (crate::session::agent_env(), crate::session::current());
+    let mine = |h: &Note| match (&named, &id) {
+        (Some(name), _) => lifecycle::held_or_written_as(h, name),
+        (None, Some(id)) => lifecycle::held_or_written_by(h, id),
+        (None, None) => false,
+    };
     if let Some(i) = live.iter().position(|h| !marks.contains_key(&h.id) && mine(h)).or_else(|| live.iter().position(|h| !marks.contains_key(&h.id))) {
         let lead = live.remove(i);
         live.insert(0, lead);

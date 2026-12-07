@@ -233,7 +233,15 @@ pub fn track(n: &Note) -> Option<String> {
 pub fn same_track(new: &Note, old: &Note) -> bool {
     match (track(new), track(old)) {
         (Some(a), Some(b)) => a == b,
-        (None, None) => crate::session::created_by(new).is_some_and(|s| crate::session::created_by(old).as_deref() == Some(s.as_str())),
+        (None, None) => {
+            // Named agents (BREADCRUMB_SESSION) sharing one Claude session each keep their own handoff.
+            let named = |n: &Note| n.field(WRITTEN_AS_KEY).and_then(yaml_scalar_string).map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty());
+            let same_name = match (named(new), named(old)) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            same_name && crate::session::created_by(new).is_some_and(|s| crate::session::created_by(old).as_deref() == Some(s.as_str()))
+        }
         _ => false,
     }
 }
@@ -263,6 +271,15 @@ pub fn held_or_written_by(n: &Note, me: &str) -> bool {
     match n.field(HELD_BY_KEY).and_then(yaml_scalar_string).filter(|s| !s.trim().is_empty()) {
         Some(who) => crate::session::same_holder(&who, me),
         None => crate::session::created_by(n).is_some_and(|by| by.trim().eq_ignore_ascii_case(me.trim())),
+    }
+}
+
+/// `held_or_written_by` for a BREADCRUMB_SESSION name: several named agents can run in one Claude session, so the
+/// name the handoff was written as decides, not the session id.
+pub fn held_or_written_as(n: &Note, name: &str) -> bool {
+    match n.field(HELD_BY_KEY).and_then(yaml_scalar_string).filter(|s| !s.trim().is_empty()) {
+        Some(who) => crate::session::same_holder(&who, name),
+        None => n.field(WRITTEN_AS_KEY).and_then(yaml_scalar_string).is_some_and(|w| w.trim().eq_ignore_ascii_case(name.trim())),
     }
 }
 
