@@ -171,6 +171,9 @@ pub enum Cmd {
         /// The paragraph, the same as the positional one
         #[arg(long, alias = "text", hide = true, allow_hyphen_values = true, conflicts_with = "text")]
         body: Option<String>,
+        /// Who writes it, the stamp names it as BREADCRUMB_SESSION would
+        #[arg(long)]
+        by: Option<String>,
         #[command(flatten)]
         _p: IgnoredProject,
     },
@@ -1460,8 +1463,8 @@ pub struct AddArgs {
     /// Put the new item straight on the queue, the same as --state queued
     #[arg(long, conflicts_with = "state")]
     pub queue: bool,
-    /// Taken and ignored, add records no author
-    #[arg(long, hide = true)]
+    /// Who writes it, recorded as BREADCRUMB_SESSION would be, for an agent that shares its session with others
+    #[arg(long)]
     pub by: Option<String>,
 }
 
@@ -1753,6 +1756,15 @@ fn notes_json(notes: &[crate::note::Note]) -> Json {
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
+    let writer = match &cli.cmd {
+        Cmd::Add(a) => a.by.clone(),
+        Cmd::Update(u) => u.by.clone(),
+        _ => None,
+    };
+    crate::session::as_writer(writer.as_deref(), || run_cmd(cli))
+}
+
+fn run_cmd(cli: Cli) -> Result<i32> {
     let out = Out { json: cli.json };
     let root = resolve_vault_path(cli.vault.as_deref())?;
     let open = || Vault::open(&root);
@@ -1837,9 +1849,6 @@ pub fn run(cli: Cli) -> Result<i32> {
                 ops::add_noted(&v, req)?
             };
             let mut created = if new_project { format!("\n(created new project {})", n.scope_label()) } else { String::new() };
-            if a.by.is_some() {
-                created.push_str("\n--by was ignored, add records no author, moves and claims do");
-            }
             if let Some(m) = slug_note {
                 created.push_str(&format!("\n{m}"));
             }
@@ -1957,12 +1966,14 @@ pub fn run(cli: Cli) -> Result<i32> {
             let notes: String = notes.iter().map(|m| format!("\n{m}")).collect();
             out.emit(format!("updated {}  {}{notes}{}{ignored}", n.id, n.title, crate::lifecycle::superseded_text(&v, &u.supersedes)), n.to_json());
         }
-        Cmd::Append { id, text, body, .. } => {
+        Cmd::Append { id, text, body, by, .. } => {
             let text = text.or(body).unwrap_or_default();
             not_a_flag(&text, &format!("append {id}"))?;
             let text = read_body_arg(Some(text), None)?.unwrap_or_default();
-            let n = ops::append(&open()?, &id, &text)?;
-            let who = crate::session::writer_signature().map(|w| format!(" as {w}")).unwrap_or_default();
+            let (n, who) = crate::session::as_writer(by.as_deref(), || -> Result<_> {
+                let n = ops::append(&open()?, &id, &text)?;
+                Ok((n, crate::session::writer_signature().map(|w| format!(" as {w}")).unwrap_or_default()))
+            })?;
             out.emit(format!("appended to {}{who}  {}", n.id, n.title), n.to_json());
         }
         Cmd::Slugs { backfill, open_only, project, yes } => {
@@ -2360,7 +2371,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             out.emit(format!("withdrew the question on {}", backlog::item_summary(&n)), n.to_json());
         }
         Cmd::Release { id, by, force, project, assignee, keep_state, note } => {
-            let opts = backlog::ReleaseOpts { force: force || assignee.is_some(), keep_state, note };
+            let opts = backlog::ReleaseOpts { force, keep_state, note };
             let v = open()?;
             match (id, assignee) {
                 (_, Some(who)) => {

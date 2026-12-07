@@ -210,9 +210,23 @@ pub fn attribute(by: Option<&str>) -> String {
 }
 
 /// The line above an appended paragraph, like `2026-10-31 neocad-4b a03e0d0a:`.
-/// BREADCRUMB_SESSION, the name a workflow gives each of its agents, which share one Claude Code session.
+/// BREADCRUMB_SESSION, the name a workflow gives each of its agents, which share one Claude Code session. A `--by`
+/// (MCP `by`) on add, update or append names the writer the same way for that one write.
 pub fn agent_env() -> Option<String> {
-    std::env::var(crate::backlog::SESSION_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    WRITER.with(|w| w.borrow().clone()).or_else(|| std::env::var(crate::backlog::SESSION_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+thread_local! {
+    static WRITER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `by` as the writer's name, as if BREADCRUMB_SESSION held it.
+pub fn as_writer<T>(by: Option<&str>, f: impl FnOnce() -> T) -> T {
+    let by = by.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+    let prev = WRITER.with(|w| std::mem::replace(&mut *w.borrow_mut(), by));
+    let out = f();
+    WRITER.with(|w| *w.borrow_mut() = prev);
+    out
 }
 
 /// Who writes, as stamps and history lines name it: BREADCRUMB_SESSION with the session id, else the session.
@@ -299,11 +313,15 @@ pub fn last_writer(n: &Note) -> Option<String> {
 /// `written by neocad-4b a03e0d0a, last by neocad-39 151cdeae`, None for notes without a stamp.
 pub fn written_line(n: &Note) -> Option<String> {
     let last = n.field(LAST_SESSION_KEY).and_then(yaml_scalar_string);
+    let first = |c: &str| match n.field(crate::lifecycle::WRITTEN_AS_KEY).and_then(yaml_scalar_string).filter(|w| !w.trim().is_empty()) {
+        Some(w) => format!("{} {}", w.trim(), short(c)),
+        None => signature(c),
+    };
     match (created_by(n), last) {
-        (Some(c), Some(l)) => Some(format!("written by {}, last by {}", signature(&c), signature(&l))),
-        (Some(c), None) => Some(format!("written by {}", signature(&c))),
+        (Some(c), Some(l)) => Some(format!("written by {}, last by {}", first(&c), signature(&l))),
+        (Some(c), None) => Some(format!("written by {}", first(&c))),
         (None, Some(l)) => Some(format!("last written by {}", signature(&l))),
-        (None, None) => None,
+        (None, None) => n.field(crate::lifecycle::WRITTEN_AS_KEY).and_then(yaml_scalar_string).filter(|w| !w.trim().is_empty()).map(|w| format!("written by {}", w.trim())),
     }
 }
 
