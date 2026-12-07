@@ -151,6 +151,9 @@ fn missing_line(missing: &[String], roots: &[PathBuf], cache: &mut HashMap<PathB
 /// `run` plus, for a project scope, the notes whose `paths` changed in the checkout picked for `cwd`.
 pub fn run_at(v: &Vault, scope: &Scope, claude_dir: Option<&std::path::Path>, cwd: &std::path::Path) -> Run {
     let mut r = run(v, scope, claude_dir);
+    if let Some(m) = crate::share::driver_problem(cwd) {
+        r.problems.push(Problem { path: crate::util::path_str(cwd), id: None, severity: "warning", message: m });
+    }
     if let Scope::Project { slug, .. } = scope {
         r.problems.extend(crate::drift::doctor_problems(v, slug, cwd, crate::drift::DOCTOR_BUDGET));
     }

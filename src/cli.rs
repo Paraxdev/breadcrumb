@@ -2152,8 +2152,9 @@ pub fn run(cli: Cli) -> Result<i32> {
             let changes = crate::fix::plan(&v);
             let applied = if yes { Some(crate::fix::apply(&v, &changes)?) } else { None };
             let expired = if yes { crate::lifecycle::sweep(&v)? } else { crate::lifecycle::sweep_plan(&v) };
-            let text = format!("{}{}", crate::fix::text(&changes, applied), crate::lifecycle::sweep_text(&expired, yes));
-            out.emit(text, json!({"applied": applied, "changes": changes, "expired": expired}));
+            let driver = crate::share::driver_fix(&cwd, yes);
+            let text = format!("{}{}{}", crate::fix::text(&changes, applied), crate::lifecycle::sweep_text(&expired, yes), driver.as_deref().unwrap_or_default());
+            out.emit(text, json!({"applied": applied, "changes": changes, "expired": expired, "merge_driver": driver}));
         }
         Cmd::Doctor { severity, scope, .. } => {
             let v = open()?;
@@ -2601,6 +2602,14 @@ pub fn run(cli: Cli) -> Result<i32> {
         Cmd::Share(sc) => {
             let v = open()?;
             let push_line = "commit the .breadcrumb changes with your change, collaborators get them on pull";
+            let repo = match &sc {
+                ShareCmd::Init { repo, .. } | ShareCmd::Push { repo, .. } | ShareCmd::Pull { repo, .. } | ShareCmd::Sync { repo, .. } => repo.clone(),
+                ShareCmd::Status { repo } | ShareCmd::Commit { repo } | ShareCmd::Resolve { repo } => repo.clone(),
+                ShareCmd::Merge { .. } => None,
+            };
+            if let Some(line) = crate::share::driver_line(repo.as_deref(), &cwd) {
+                eprint!("{line}");
+            }
             match sc {
                 ShareCmd::Init { project, repo, auto } => {
                     let r = crate::share::init(&v, project.as_deref(), repo.as_deref(), &auto, &cwd)?;
