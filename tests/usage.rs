@@ -55,13 +55,13 @@ fn a_command_logs_its_path_outcome_project_session_and_chars_but_no_text() {
 fn a_refused_line_keeps_only_the_word_and_the_suggestion() {
     let (_d, v) = common::vault();
     crumb(&v, None, &["gren", "abc1234"]);
-    crumb(&v, None, &["add", "-t", "Private words here", "--text", "private body"]);
+    crumb(&v, None, &["add", "-t", "Private words here", "--bdy", "private body"]);
     crumb(&v, None, &["list", "--status", "actve"]);
     crumb(&v, None, &["Fix the login bug please"]);
     let l = lines(&v);
     assert_eq!(l.len(), 4, "{l:#?}");
     assert_eq!((l[0]["cmd"].as_str(), l[0]["outcome"].as_str(), l[0]["miss"].as_str(), l[0]["hint"].as_str()), (Some("cli"), Some("unknown_command"), Some("gren"), Some("land green")));
-    assert_eq!((l[1]["cmd"].as_str(), l[1]["miss"].as_str(), l[1]["hint"].as_str()), (Some("add"), Some("--text"), Some("--body")));
+    assert_eq!((l[1]["cmd"].as_str(), l[1]["miss"].as_str(), l[1]["hint"].as_str()), (Some("add"), Some("--bdy"), Some("--body")));
     assert_eq!((l[2]["cmd"].as_str(), l[2]["outcome"].as_str(), l[2]["miss"].as_str(), l[2]["hint"].as_str()), (Some("list"), Some("bad_value"), Some("actve"), Some("active")));
     assert_eq!(l[3]["miss"], "<text>");
     let text = raw(&v);

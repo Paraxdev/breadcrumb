@@ -94,7 +94,6 @@ fn commands_on_an_id_accept_and_ignore_a_project() {
     let a = common::add(&v, "Thing", "task", Some("app"), &[]);
     for args in [
         vec!["get", &a.id, "-p", "elsewhere"],
-        vec!["update", &a.id, "--tag", "x", "--project", "elsewhere"],
         vec!["append", &a.id, "more", "-p", "elsewhere"],
         vec!["verify", &a.id, "-p", "elsewhere"],
         vec!["claim", &a.id, "--by", "me", "-p", "elsewhere"],
@@ -167,14 +166,46 @@ fn free_text_may_start_with_a_hyphen() {
 }
 
 #[test]
-fn update_says_when_it_ignored_another_project() {
+fn update_project_moves_a_note_keeping_its_id() {
     let (_d, v) = common::vault();
+    common::add(&v, "Web home", "note", Some("web"), &[]);
     let a = common::add(&v, "Thing", "task", Some("app"), &[]);
-    let (_, out, _) = crumb(&v, &["update", &a.id, "--tag", "x", "-p", "web"]);
-    assert!(out.ends_with("\n-p web was ignored, the note stays in app, no command moves a note to another project\n"), "{out}");
-    let (_, out, _) = crumb(&v, &["update", &a.id, "--tag", "y", "-p", "App"]);
-    assert!(!out.contains("ignored"), "{out}");
+    let (ok, out, err) = crumb(&v, &["update", &a.id, "--tag", "y", "-p", "App"]);
+    assert!(ok && !out.contains("moved"), "{out}{err}");
+    let (ok, out, err) = crumb(&v, &["update", &a.id, "-p", "web"]);
+    assert!(ok && out.contains("moved to web"), "{out}{err}");
+    let n = v.get(&a.id).unwrap();
+    assert_eq!(n.project.as_deref(), Some("web"));
+    assert!(n.path.as_ref().unwrap().to_string_lossy().replace('\\', "/").contains("projects/web/"), "{:?}", n.path);
+    assert!(n.body.contains("project app -> web"), "{}", n.body);
+    assert_eq!(v.load_notes().iter().filter(|x| x.id == a.id).count(), 1, "the old file is gone");
+    let (ok, _, err) = crumb(&v, &["update", &a.id, "-p", "nowhere"]);
+    assert!(!ok && err.contains("nowhere"), "{err}");
+    let (ok, out, _) = crumb(&v, &["update", &a.id, "--global"]);
+    assert!(ok && out.contains("moved to global"), "{out}");
+    assert!(v.get(&a.id).unwrap().project.is_none());
+
+    let srv = breadcrumb::mcp::Server { vault_root: v.root.clone(), cwd: v.root.clone() };
+    let args = serde_json::json!({"id": a.id, "move_to": "app"}).as_object().unwrap().clone();
+    assert!(srv.call_tool("update", &args).unwrap().contains("moved to app"));
     assert_eq!(v.get(&a.id).unwrap().project.as_deref(), Some("app"));
+}
+
+#[test]
+fn add_takes_body_words_queue_and_priority() {
+    let (_d, v) = common::vault();
+    let (ok, _, err) = crumb(&v, &["add", "Loose words", "the", "rest", "is", "body", "-p", "app"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = crumb(&v, &["add", "Short body", "-b", "short flag body", "-p", "app"]);
+    assert!(ok, "{err}");
+    let (ok, _, err) = crumb(&v, &["add", "Queued one", "-k", "task", "--queue", "--priority", "p1", "-p", "app"]);
+    assert!(ok, "{err}");
+    let notes = v.load_notes();
+    let by = |t: &str| notes.iter().find(|n| n.title == t).unwrap().clone();
+    assert_eq!(by("Loose words").body.trim(), "the rest is body");
+    assert_eq!(by("Short body").body.trim(), "short flag body");
+    let q = by("Queued one");
+    assert_eq!((backlog::state(&q).as_str(), q.field("priority").and_then(|p| p.as_str().map(str::to_string)).as_deref()), ("queued", Some("p1")));
 }
 
 #[test]
@@ -247,10 +278,8 @@ fn a_mistyped_flag_before_the_title_of_add_or_idea_is_named() {
         assert!(!ok && err.contains(&format!("error: unknown flag {flag}, `breadcrumb {sub} --help` lists the flags, and text that starts with -- goes last, after a lone --")), "{args:?}: {err}");
     }
     assert!(v.load_notes().is_empty(), "nothing was saved");
-    let (ok, _, err) = crumb(&v, &["add", "title", "more words"]);
-    assert!(!ok && err.contains("unexpected argument 'more words'"), "clap's own message stays for the rest: {err}");
     let (ok, _, err) = crumb(&v, &["add", "title", "extra", "--body", "--foo"]);
-    assert!(!ok && err.contains("unexpected argument 'extra'") && !err.contains("unknown flag"), "a flag's value is never blamed: {err}");
+    assert!(!ok && err.contains("both give the body") && !err.contains("unknown flag"), "a flag's value is never blamed: {err}");
     for args in [&["board", "--kind", "idea", "--bogus"][..], &["search", "add", "--limt", "5"][..], &["list", "-k", "add", "--bogus"][..]] {
         let (ok, _, err) = crumb(&v, args);
         assert!(!ok && !err.contains("--help` lists the flags") && err.contains("unexpected argument"), "another command with add or idea as a value keeps clap's message: {args:?}: {err}");

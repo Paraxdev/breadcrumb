@@ -1052,6 +1052,38 @@ pub fn set_status(v: &Vault, id: &str, status: &str) -> Result<Note> {
     Ok(note)
 }
 
+/// Moves a note to another project's folder, or to global with `None`, keeping its id, so a note written from the
+/// wrong checkout ends up where its project's digest finds it. `None` from the result means it was there already.
+pub fn rehome(v: &Vault, id: &str, project: Option<&str>) -> Result<Option<Note>> {
+    let project = match project {
+        Some(p) => {
+            let slug = check_slug(&p.trim().to_ascii_lowercase())?;
+            if v.load_project(&slug)?.is_none() {
+                return Err(unknown_project_error(v, &slug));
+            }
+            Some(slug)
+        }
+        None => None,
+    };
+    let _g = v.lock()?;
+    let mut note = v.get(id)?;
+    if note.project == project {
+        return Ok(None);
+    }
+    let from = note.project.clone().unwrap_or_else(|| "global".into());
+    let old = note.path.take().unwrap();
+    note.project = project;
+    note.updated = crate::util::now();
+    let to = note.project.clone().unwrap_or_else(|| "global".into());
+    note.body = crate::backlog::append_history(&note.body, &crate::backlog::history_line("project", &from, &to, &crate::backlog::session_name(None).unwrap_or_else(|| "user".into())));
+    let new = v.write_note(&mut note)?;
+    if new != old {
+        std::fs::remove_file(&old)?;
+    }
+    v.commit(&[old, new], &commit_msg("move", &note))?;
+    Ok(Some(note))
+}
+
 pub fn delete(v: &Vault, id: &str) -> Result<Note> {
     let _g = v.lock()?;
     let note = v.get(id)?;
