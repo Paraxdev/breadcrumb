@@ -586,7 +586,8 @@ impl Server {
                     let cwd = self.cwd_of(a);
                     let repo = s(a, "path").map(PathBuf::from);
                     let dry = b(a, "dry_run");
-                    match s(a, "mode").as_deref().unwrap_or("status") {
+                    let driver = crate::share::driver_line(repo.as_deref(), &cwd).unwrap_or_default();
+                    let done: Result<String> = match s(a, "mode").as_deref().unwrap_or("status") {
                         "status" => {
                             let (x, y) = crate::share::sync_at(&v, repo.as_deref(), &cwd, true)?;
                             Ok(format!("{}{}", crate::share::status_text(&x, &y), crate::share::pending_text(Path::new(&x.repo))))
@@ -607,7 +608,8 @@ impl Server {
                             Ok(format!("{} {}/.breadcrumb for project {}\n{}", if r.created { "created" } else { "pushed into" }, r.repo, r.manifest.slug, r.push.text()))
                         }
                         other => bail!("mode must be status, sync, pull, push, init, commit or resolve, got '{other}'"),
-                    }
+                    };
+                    done.map(|t| format!("{driver}{t}"))
                 }
                 other => bail!("action must be list, link, config, usage or share, got '{other}'"),
             },
@@ -707,7 +709,8 @@ impl Server {
                 let apply = b(a, "apply");
                 let applied = if apply { Some(crate::fix::apply(&v, &changes)?) } else { None };
                 let expired = if apply { crate::lifecycle::sweep(&v)? } else { crate::lifecycle::sweep_plan(&v) };
-                Ok(format!("{}{}", crate::fix::text(&changes, applied), crate::lifecycle::sweep_text(&expired, apply)).replace("--yes", "apply: true"))
+                let driver = crate::share::driver_fix(&self.cwd_of(a), apply).unwrap_or_default();
+                Ok(format!("{}{}{driver}", crate::fix::text(&changes, applied), crate::lifecycle::sweep_text(&expired, apply)).replace("--yes", "apply: true"))
             }
             "doctor" => {
                 let min = s(a, "severity").as_deref().map(crate::doctor::parse_severity).transpose()?;

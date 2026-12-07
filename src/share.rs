@@ -509,12 +509,13 @@ pub fn sync_at(v: &Vault, repo: Option<&Path>, cwd: &Path, dry_run: bool) -> Res
 /// SessionStart: pulls when the repo asks for it, the line for the digest when something came in or waits to go out.
 pub fn auto_pull(root: &Path, cwd: &Path) -> Option<String> {
     let repo = find_repo(cwd)?;
-    let m = load_manifest(&repo).ok()?;
-    if m.auto == "off" {
-        return None;
-    }
-    let v = Vault::open(root).ok()?;
     let mut parts = vec![];
+    if ensure_driver_config(&repo) {
+        parts.push(DRIVER_SET.to_string());
+    }
+    let line = |parts: Vec<String>| (!parts.is_empty()).then(|| format!("Shared ({}/{DIR}): {}\n", path_str(&repo), parts.join(", ")));
+    let Some(m) = load_manifest(&repo).ok().filter(|m| m.auto != "off") else { return line(parts) };
+    let Ok(v) = Vault::open(root) else { return line(parts) };
     match pull(&v, &repo, false) {
         Ok(r) if r.changed() > 0 || r.bound => {
             let mut s = format!("pulled {} new and {} updated notes from {DIR}", r.added.len(), r.updated.len());
@@ -532,7 +533,7 @@ pub fn auto_pull(root: &Path, cwd: &Path) -> Option<String> {
     {
         parts.push(format!("{} notes changed in the vault are not in {DIR} yet, `breadcrumb share push` writes them", r.changed()));
     }
-    (!parts.is_empty()).then(|| format!("Shared ({}/{DIR}): {}\n", path_str(&repo), parts.join(", ")))
+    line(parts)
 }
 
 /// SessionEnd: with auto = sync, writes what changed this session into the repo folder.
@@ -642,18 +643,67 @@ pub fn ensure_merge_driver(repo: &Path) -> bool {
             return false;
         }
     }
+    ensure_driver_config(repo);
+    true
+}
+
+const DRIVER_ARGS: &str = "share merge %O %A %B";
+
+fn driver_command() -> String {
     let exe = std::env::current_exe()
         .ok()
         .filter(|p| p.file_stem().is_some_and(|s| s == "breadcrumb" || s == "crumb"))
         // git runs the driver through sh, which eats backslashes.
         .map(|p| path_str(&p).replace('\\', "/"))
         .unwrap_or_else(|| "breadcrumb".into());
-    let driver = format!("\"{exe}\" share merge %O %A %B");
-    if crate::git::ok(repo, &["config", "--get", "merge.breadcrumb.driver"]).ok().as_deref() != Some(driver.as_str()) {
-        let _ = crate::git::ok(repo, &["config", "merge.breadcrumb.name", "breadcrumb note merge"]);
-        return crate::git::ok(repo, &["config", "merge.breadcrumb.driver", &driver]).is_ok();
+    format!("\"{exe}\" {DRIVER_ARGS}")
+}
+
+/// Whether the checkout's committed merge attribute lacks the git config that names the driver. Git config is not
+/// cloned, so every clone and every new machine starts without it. A driver set by another breadcrumb build counts
+/// while its exe still exists.
+pub fn driver_missing(repo: &Path) -> bool {
+    if crate::git::toplevel(repo).is_none() || !read_text(&repo.join(DIR).join(".gitattributes")).unwrap_or_default().lines().any(|l| l.trim() == MERGE_ATTR) {
+        return false;
     }
-    true
+    let Ok(set) = crate::git::ok(repo, &["config", "--get", "merge.breadcrumb.driver"]) else { return true };
+    let Some(exe) = set.trim().strip_suffix(DRIVER_ARGS).map(|e| e.trim().trim_matches('"')) else { return true };
+    !(exe == "breadcrumb" || exe == "crumb" || Path::new(exe).is_file())
+}
+
+/// Sets the driver's git config when `driver_missing`, true when it did.
+pub fn ensure_driver_config(repo: &Path) -> bool {
+    if !driver_missing(repo) {
+        return false;
+    }
+    let _ = crate::git::ok(repo, &["config", "merge.breadcrumb.name", "breadcrumb note merge"]);
+    crate::git::ok(repo, &["config", "merge.breadcrumb.driver", &driver_command()]).is_ok()
+}
+
+pub const DRIVER_SET: &str = "set git config merge.breadcrumb.driver in this clone, so shared notes changed on two branches merge by field";
+
+/// Every share command, the SessionStart hook and doctor --fix run this first: the line saying the driver's git config
+/// was set, None when it already was or the checkout shares nothing.
+pub fn driver_line(repo: Option<&Path>, cwd: &Path) -> Option<String> {
+    let repo = repo.map(crate::util::absolutize).or_else(|| find_repo(cwd))?;
+    ensure_driver_config(&repo).then(|| format!("{DRIVER_SET}\n"))
+}
+
+const DRIVER_UNSET: &str = "git config merge.breadcrumb.driver is not set in this clone, so shared notes changed on two branches conflict instead of merging by field";
+
+/// The doctor warning for the checkout at `cwd`.
+pub fn driver_problem(cwd: &Path) -> Option<String> {
+    let repo = find_repo(cwd)?;
+    driver_missing(&repo).then(|| format!("{DRIVER_UNSET}, `breadcrumb doctor --fix --yes` or any share command sets it"))
+}
+
+/// doctor --fix: sets the driver's git config with `yes`, else says it would.
+pub fn driver_fix(cwd: &Path, yes: bool) -> Option<String> {
+    let repo = find_repo(cwd)?;
+    if !yes {
+        return driver_missing(&repo).then(|| format!("would set git config merge.breadcrumb.driver in {}, --yes sets it\n", path_str(&repo)));
+    }
+    ensure_driver_config(&repo).then(|| format!("{DRIVER_SET}\n"))
 }
 
 fn split_history(body: &str) -> (String, Vec<String>, String) {

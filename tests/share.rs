@@ -313,3 +313,42 @@ fn merge_texts_keeps_what_the_older_side_added_but_not_what_the_newer_side_remov
     assert!(body.contains("One.") && body.contains("Three.") && !body.contains("Two."), "{body}");
     assert!(share::merge_texts(None, "not a note", &newer).is_none());
 }
+
+#[test]
+fn a_clone_without_the_driver_config_gets_it_from_any_share_command_the_hook_or_doctor_fix_and_says_so() {
+    let (dir, v) = common::vault();
+    let r = repo(dir.path());
+    ops::project_link(&v, "shared", &r, None).unwrap();
+    common::add(&v, "Login times out", "task", Some("shared"), &[]);
+    share::init(&v, Some("shared"), Some(&r), "off", &r).unwrap();
+    let unset = || common::git(&r, &["config", "--remove-section", "merge.breadcrumb"]);
+    let driver = || breadcrumb::git::ok(&r, &["config", "--get", "merge.breadcrumb.driver"]).ok();
+    let crumb = |args: &[&str]| {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_crumb")).args(args).current_dir(&r).env("BREADCRUMB_HOME", &v.root).env_remove("CLAUDE_CODE_SESSION_ID").env_remove("BREADCRUMB_SESSION").output().unwrap();
+        (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+    };
+
+    for args in [&["share", "status"][..], &["share", "commit"], &["share", "pull", "--dry-run"]] {
+        unset();
+        let (_, err) = crumb(args);
+        assert!(err.contains(share::DRIVER_SET), "{args:?}: {err}");
+        assert!(driver().is_some_and(|d| d.ends_with("share merge %O %A %B")), "{args:?}");
+        let (_, err) = crumb(args);
+        assert!(!err.contains(share::DRIVER_SET), "only when it set it: {err}");
+    }
+
+    unset();
+    let line = share::auto_pull(&v.root, &r).unwrap_or_default();
+    assert!(line.contains(share::DRIVER_SET), "the hook sets it even with auto = off: {line}");
+    assert!(driver().is_some());
+
+    unset();
+    let (out, _) = crumb(&["doctor"]);
+    assert!(out.contains("merge.breadcrumb.driver is not set"), "{out}");
+    let (out, _) = crumb(&["doctor", "--fix"]);
+    assert!(out.contains("would set git config merge.breadcrumb.driver") && driver().is_none(), "{out}");
+    let (out, _) = crumb(&["doctor", "--fix", "--yes"]);
+    assert!(out.contains(share::DRIVER_SET) && driver().is_some(), "{out}");
+    let (out, _) = crumb(&["doctor"]);
+    assert!(!out.contains("merge.breadcrumb.driver"), "{out}");
+}
