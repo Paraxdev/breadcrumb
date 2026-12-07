@@ -132,6 +132,8 @@ fn a_handoff_whose_items_landed_stops_leading_the_digest() {
     assert!(d.contains(&format!("Latest handoff {} (", e.v.get(&newer).unwrap().handle())), "{d}");
 
     mv(&e.v, &ui.id, "review");
+    assert!(!digest(&e).contains("UI state [settled"), "review is still work");
+    mv(&e.v, &ui.id, "done");
     let d = digest(&e);
     assert!(d.contains(&format!("Latest handoff {} (", e.v.get(&older).unwrap().handle())), "{d}");
     assert!(d.contains("UI state [settled, the 1 items it names landed]"), "{d}");
@@ -352,7 +354,7 @@ fn other_handoffs_show_the_age_of_their_last_write_and_open_ones_come_first() {
         aged_handoff(&e.v, t, &format!("Continue {}.", item.id), 5 - i as i64, 5 - i as i64);
     }
     let lead = aged_handoff(&e.v, "Current state", "Where we are.", 1, 1);
-    mv(&e.v, &item.id, "review");
+    mv(&e.v, &item.id, "done");
     let d = digest(&e);
     assert!(d.contains(&format!("Latest handoff {} (", lead.handle())), "{d}");
     let others = others_block(&d);
@@ -504,7 +506,7 @@ fn an_old_handoff_that_names_no_items_does_not_lead_over_a_much_newer_settled_on
     let item = common::add(&e.v, "Release 41", "feature", Some("app"), &[]);
     let old = aged_handoff(&e.v, "Crash investigation", "Read logs, nothing deployed.", 150, 150);
     let release = aged_handoff(&e.v, "Dev release 41", &format!("Shipped {}.", item.id), 24, 24);
-    mv(&e.v, &item.id, "review");
+    mv(&e.v, &item.id, "done");
     let d = digest(&e);
     assert!(!d.contains("Latest handoff"), "{d}");
     let others = others_block(&d);

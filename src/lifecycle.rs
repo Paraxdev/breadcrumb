@@ -173,6 +173,33 @@ pub fn live_handoffs<'a>(notes: &'a [Note], project: Option<&str>, lapsed: &Laps
     live
 }
 
+/// Whether a note names the project by its slug as a word in its title, body or tags, `_` read as `-`, so a global
+/// note written from outside the checkout still reaches the project's digest.
+pub fn mentions(n: &Note, slug: &str) -> bool {
+    let slug = slug.to_ascii_lowercase();
+    let text = format!("{}\n{}\n{}", n.title, n.body, n.tags.join(" ")).to_ascii_lowercase();
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).any(|w| w.trim_matches(|c| c == '-' || c == '_').replace('_', "-") == slug)
+}
+
+const NEXT_CHARS: usize = 120;
+
+/// The first line under a handoff's `## Next` heading, or of a paragraph starting `Next:`, cut short.
+pub fn next_line(h: &Note) -> Option<String> {
+    let lines: Vec<&str> = h.body.lines().collect();
+    let found = lines.iter().enumerate().find_map(|(i, l)| {
+        let t = l.trim().trim_start_matches(['*', '_']);
+        if t.trim_start_matches('#').trim().eq_ignore_ascii_case("next") && t.starts_with('#') {
+            lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string)
+        } else {
+            let lower = t.to_ascii_lowercase();
+            lower.starts_with("next:").then(|| t[5..].trim_start_matches(['*', '_']).trim().to_string()).filter(|r| !r.is_empty())
+        }
+    })?;
+    let one = crate::util::one_line(found.trim_start_matches(['-', '*', ' ']));
+    let cut: String = one.chars().take(NEXT_CHARS).collect();
+    Some(if cut.chars().count() < one.chars().count() { format!("{}...", cut.trim_end()) } else { cut })
+}
+
 pub fn track(n: &Note) -> Option<String> {
     n.field(TRACK_KEY).and_then(yaml_scalar_string).map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty())
 }
@@ -189,7 +216,7 @@ pub fn same_track(new: &Note, old: &Note) -> bool {
 
 /// Keeps the writer's session name as it was, names change across restarts and the digest should not credit the new one.
 pub fn stamp_writer_name(n: &mut Note) {
-    if let Some(name) = crate::session::current().and_then(|id| crate::session::find(&id)).and_then(|s| s.name) {
+    if let Some(name) = crate::session::agent_env().or_else(|| crate::session::current().and_then(|id| crate::session::find(&id)).and_then(|s| s.name)) {
         n.set_field(WRITTEN_AS_KEY, Value::String(name));
     }
 }
@@ -257,12 +284,16 @@ pub fn named_items<'a>(h: &Note, all: &'a [Note]) -> Vec<&'a Note> {
     out
 }
 
-/// How many items the handoff names when every one of them landed (review, done, shipped, rejected or archived), so the
-/// work it hands over is finished and it no longer leads the digest.
+/// Whether an item's work is finished: shipped, rejected, archived, or done and not left on a branch.
+pub fn landed(n: &Note) -> bool {
+    n.is_archived() || matches!(state(n).as_str(), "shipped" | "rejected") || (state(n) == "done" && !crate::backlog::done_on_branch(n))
+}
+
+/// How many items the handoff names when every one of them landed, so the work it hands over is finished and it no
+/// longer leads the digest. Review is still work, and so is a done item whose branch has not merged.
 pub fn settled(h: &Note, all: &[Note]) -> Option<usize> {
     let named = named_items(h, all);
-    let landed = |n: &&Note| n.is_archived() || matches!(state(n).as_str(), "review" | "done" | "shipped" | "rejected");
-    (!named.is_empty() && named.iter().all(landed)).then_some(named.len())
+    (!named.is_empty() && named.iter().all(|n| landed(n))).then_some(named.len())
 }
 
 /// Backlog items `old` names that have not landed and `new` does not name, empty when `new` names `old` itself.
@@ -272,8 +303,7 @@ pub fn left_open<'a>(new: &Note, old: &Note, all: &'a [Note]) -> Vec<&'a Note> {
         return vec![];
     }
     let carried = named_items(new, all);
-    let landed = |n: &Note| n.is_archived() || matches!(state(n).as_str(), "review" | "done" | "shipped" | "rejected");
-    named_items(old, all).into_iter().filter(|n| !landed(n) && !carried.iter().any(|c| c.id == n.id)).collect()
+    named_items(old, all).into_iter().filter(|n| !landed(n) && state(n) != "review" && !carried.iter().any(|c| c.id == n.id)).collect()
 }
 
 /// Whether `add` of `new` replaces `old` by itself: the same track, or the same session when `old` hands over no open
