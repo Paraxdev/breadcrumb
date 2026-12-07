@@ -38,7 +38,7 @@ const SETTINGS: &[Def] = &[
     Def { key: "build_root", about: "build dir prefix for `wt new`, slots are <build_root>pool-<n>, a fresh dir <build_root><name>, unset leases none", words: &[], project: true },
     Def { key: "worktree_pool", about: "warm build dirs `wt new` leases from, 0 gives each worktree a fresh one", words: &[], project: true },
     Def { key: "worktree_base", about: "branch worktrees start from and merge into, unset is the main checkout's branch", words: &[], project: true },
-    Def { key: "review_gate", about: "steps an item whose paths or commits touch a glob must pass with an evidence file, `glob=step` rules separated by `;`, like `src/ui/**=Rendered: screenshot at 1080p`", words: &[], project: true },
+    Def { key: "review_gate", about: "steps an item whose paths or commits touch a glob must pass with an evidence file, `glob=step` rules separated by `;`, like `src/ui/**=image: screenshot at 1080p`, a step that starts with image:, video:, text: or pdf: needs a file of that kind", words: &[], project: true },
     Def { key: "adapt_threshold", about: "times sessions repeat a refused word or flag, from 2 or more sessions, before it is filed as a judgment by itself, 0 is off", words: &[], project: false },
     Def { key: "auto_commit", about: "commit every write to git", words: &[], project: false },
     Def { key: "lock_timeout_secs", about: "seconds a write waits for the vault lock", words: &[], project: false },
