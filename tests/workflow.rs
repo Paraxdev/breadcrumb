@@ -394,3 +394,48 @@ fn global_workflows_install_check_and_sync_with_global_and_a_project_run_points_
     assert!(s.global && !s.files.is_empty(), "{s:?}");
     assert!(fs::read_to_string(v.root.join("global/workflows/review.js")).unwrap().contains("// tweak"));
 }
+
+#[test]
+fn cli_sync_exits_1_on_a_conflict_and_0_once_forced() {
+    let (d, v, proj, file) = setup();
+    workflow::save(&v, &[file.clone()], None, false, &proj).unwrap();
+    let sync = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_crumb"))
+            .args(["workflow", "sync", "--project", "demo-app"])
+            .args(extra)
+            .current_dir(&proj)
+            .env("BREADCRUMB_HOME", &v.root)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("BREADCRUMB_SESSION")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(sync(&[]).status.code(), Some(0));
+    save_elsewhere(&v, d.path(), "review", "vault side");
+    fs::write(&file, "local side").unwrap();
+    let o = sync(&[]);
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("conflict"));
+    assert_eq!(sync(&["--force"]).status.code(), Some(0));
+}
+
+#[test]
+fn syncs_of_two_checkouts_at_once_both_keep_their_last_sync() {
+    let (d, v, proj, file) = setup();
+    workflow::save(&v, &[file.clone()], None, false, &proj).unwrap();
+    let other = d.path().join("demo-copy");
+    fs::create_dir_all(other.join(".claude").join("workflows")).unwrap();
+    std::thread::scope(|s| {
+        for dir in [&proj, &other] {
+            let v = &v;
+            s.spawn(move || {
+                for _ in 0..5 {
+                    workflow::sync(v, Some("demo-app"), dir, false, false, dir).unwrap();
+                }
+            });
+        }
+    });
+    let state = fs::read_to_string(v.root.join(".local").join("workflow-sync.json")).unwrap();
+    let keys = serde_json::from_str::<serde_json::Value>(&state).unwrap().as_object().unwrap().len();
+    assert_eq!(keys, 2, "{state}");
+}
