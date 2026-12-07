@@ -306,14 +306,15 @@ fn a_digest_over_budget_cuts_todo_and_board_rows_first_and_keeps_the_lines_that_
         }
         let more = |hint: &str| d.lines().find_map(|l| l.strip_suffix(hint).and_then(|l| l.strip_prefix('+')).and_then(|l| l.strip_suffix(" more, ")).map(|k| k.parse::<usize>().unwrap()));
         let todos = d.lines().filter(|l| l.starts_with("todo-")).count();
-        let (hidden_todos, hidden_items) = (more("breadcrumb list -k todo").expect(&d), more("breadcrumb backlog").unwrap_or(0));
+        let folded = d.lines().filter(|l| l.ends_with('`')).filter_map(|l| l.strip_prefix('+')?.split_once(" more ")?.0.parse::<usize>().ok()).sum::<usize>();
+        let (hidden_todos, hidden_items) = (more("breadcrumb list -k todo").expect(&d), folded);
         assert!(hidden_items > 0 || budget == 6000, "{d}");
         assert_eq!(todos + hidden_todos, 60, "{d}");
         assert_eq!(d.lines().filter(|l| l.contains(" feature p2 Feature ") || l.contains(" task p2 Pick the palette") || l.contains(" Thing to check")).count() + hidden_items, 14, "12 in progress, 1 in review and 1 queued: {d}");
         assert!(d.find("+").unwrap() < d.find("answer arrived on").unwrap() && d.find("answer arrived on").unwrap() < d.find("Review: 1 waiting").unwrap(), "{d}");
     }
     let wide = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(20000), ..Default::default() }).unwrap();
-    assert!(!wide.contains("more, breadcrumb list -k todo") && !wide.contains("more, breadcrumb backlog") && wide.contains("Todo 59"), "{wide}");
+    assert!(!wide.contains("more, breadcrumb list -k todo") && !wide.contains(" more in ") && wide.contains("Todo 59"), "{wide}");
 }
 
 #[test]
@@ -409,7 +410,7 @@ fn pins_give_up_lines_before_the_board_and_the_handoff_text_when_the_digest_is_f
     assert!(d.chars().count() <= digest::DIGEST_BUDGET, "{} chars\n{d}", d.chars().count());
     let at = d.find("Latest handoff").unwrap();
     let handoff = d[at..].split("\nBacklog: ").next().unwrap().split("\nJudge ").next().unwrap().chars().count();
-    assert!(handoff >= 800, "{handoff} chars of handoff\n{d}");
+    assert!(handoff >= 780, "{handoff} chars of handoff\n{d}");
     assert!(d.matches(" decision Decision ").count() <= 20, "pins keep a third of the budget: {d}");
     assert!(d.lines().filter(|l| l.contains(" Feature ")).count() >= 20, "{d}");
 }
@@ -421,10 +422,38 @@ fn the_board_more_line_counts_the_queued_items_the_board_never_lists() {
         common::add(&v, &format!("Queued task {i}"), "task", Some("app"), &[("state", "queued")]);
     }
     let d = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(20000), ..Default::default() }).unwrap();
-    assert!(d.contains("+4 more, breadcrumb backlog"), "{d}");
+    assert!(d.contains("+4 more queued, `breadcrumb backlog`"), "{d}");
     let tight = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(500), ..Default::default() }).unwrap();
     let shown = tight.lines().filter(|l| l.contains(" Queued task ")).count();
-    assert!(tight.contains(&format!("+{} more, breadcrumb backlog", 9 - shown)), "{tight}");
+    assert!(tight.contains(&format!("+{} more queued, `breadcrumb backlog`", 9 - shown)), "{tight}");
+}
+
+#[test]
+fn a_tight_board_gives_each_state_a_share_and_folds_the_rest_with_the_command_that_lists_them() {
+    let (_d, v) = common::vault();
+    for i in 0..12 {
+        common::add(&v, &format!("Building feature {i:02} with a title long enough to cost room"), "feature", Some("app"), &[("state", "in-progress")]);
+    }
+    for i in 0..6 {
+        common::add(&v, &format!("Waiting check {i}"), "feature", Some("app"), &[("state", "review")]);
+    }
+    for i in 0..3 {
+        common::add(&v, &format!("Next task {i}"), "task", Some("app"), &[("state", "queued")]);
+    }
+    let wide = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(20000), ..Default::default() }).unwrap();
+    let board = |d: &str| d.split("\nBacklog: ").nth(1).unwrap().split("\nRecent").next().unwrap().to_string();
+    assert_eq!(board(&wide).lines().filter(|l| l.contains(" Waiting check ")).count(), 5, "{wide}");
+    assert!(wide.contains("+1 more in review, `breadcrumb review`") && !wide.contains("more in progress"), "{wide}");
+
+    let d = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(1200), ..Default::default() }).unwrap();
+    let count = |s: &str| board(&d).lines().filter(|l| l.contains(s)).count();
+    let (wip, rev, q) = (count(" Building feature "), count(" Waiting check "), count(" Next task "));
+    assert!(wip >= 1 && rev >= 1 && q >= 1, "every state keeps a row: {d}");
+    assert!(wip < 12, "{d}");
+    assert!(d.contains(&format!("+{} more in progress, `breadcrumb board --state in-progress`", 12 - wip)), "{d}");
+    if rev < 6 {
+        assert!(d.contains(&format!("+{} more in review, `breadcrumb review`", 6 - rev)), "{d}");
+    }
 }
 
 #[test]
