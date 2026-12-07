@@ -2523,17 +2523,20 @@ pub fn in_digest(n: &Note) -> bool {
     is_item(n) && matches!(state(n).as_str(), "in-progress" | "queued")
 }
 
-/// Compact backlog lines for the context digest, empty when the scope has no items.
 const CONTEXT_QUEUED: usize = 5;
-const CONTEXT_REVIEW: usize = 3;
+const CONTEXT_REVIEW: usize = 5;
 
 fn listed_queued(n: &Note) -> bool {
     state(n) == "queued" && !crate::question::locked(n) && being_built(n).is_none()
 }
 
-/// The queued items `context_section` leaves out.
-pub fn context_hidden(scope_notes: &[Note]) -> usize {
-    scope_notes.iter().filter(|n| is_item(n) && listed_queued(n)).count().saturating_sub(CONTEXT_QUEUED)
+/// A board section's rows, at most `cap`, then its fold line `+N more <what>, `<cmd>``, written even for 0 so the
+/// digest can fold the rows it cuts into it (`+0` lines never show).
+fn board_rows(s: &mut String, rows: &[String], cap: usize, what: &str, cmd: &str) {
+    for r in rows.iter().take(cap) {
+        let _ = writeln!(s, "{r}");
+    }
+    let _ = writeln!(s, "+{} more {what}, `{cmd}`", rows.len().saturating_sub(cap));
 }
 
 /// `merged` holds the branches git says are merged, see `git::merged_branches`.
@@ -2556,34 +2559,27 @@ pub fn context_section(scope_notes: &[Note], all: &[Note], merged: &std::collect
     let mut wip: Vec<&Note> = items.iter().copied().filter(|n| state(n) == "in-progress").collect();
     // Live work first, stale claims of a busy project would otherwise hide it behind higher priorities.
     wip.sort_by(|a, b| last_activity(b).cmp(&last_activity(a)).then(a.id.cmp(&b.id)));
+    let short = |n: &Note| BoardItem::from_note(n, &idx).short();
     if !wip.is_empty() {
         s.push_str("In progress:\n");
-        for n in wip {
-            let _ = writeln!(s, "{}", BoardItem::from_note(n, &idx).short());
-        }
+        board_rows(&mut s, &wip.iter().map(|n| short(n)).collect::<Vec<_>>(), usize::MAX, "in progress", "breadcrumb board --state in-progress");
     }
     let mut review: Vec<&Note> = items.iter().copied().filter(|n| state(n) == "review").collect();
-    if (1..=CONTEXT_REVIEW).contains(&review.len()) {
+    if !review.is_empty() {
         sort_items(&mut review);
         s.push_str("In review:\n");
-        for n in review {
-            let by = str_field(n, BUILT_BY_KEY).map(|b| format!(", built by {b}")).unwrap_or_default();
-            let _ = writeln!(s, "{}{by}", BoardItem::from_note(n, &idx).short());
-        }
+        let rows: Vec<String> = review.iter().map(|n| format!("{}{}", short(n), str_field(n, BUILT_BY_KEY).map(|b| format!(", built by {b}")).unwrap_or_default())).collect();
+        board_rows(&mut s, &rows, CONTEXT_REVIEW, "in review", "breadcrumb review");
     }
     if !built.is_empty() {
         s.push_str("Being built (stored as queued):\n");
-        for n in built {
-            let _ = writeln!(s, "{}", BoardItem::from_note(n, &idx).short());
-        }
+        board_rows(&mut s, &built.iter().map(|n| short(n)).collect::<Vec<_>>(), usize::MAX, "being built", "breadcrumb board --state being-built");
     }
     let mut queued: Vec<&Note> = items.iter().copied().filter(|n| listed_queued(n)).collect();
     sort_items(&mut queued);
     if !queued.is_empty() {
         s.push_str("Queued (next takes the first unblocked):\n");
-        for n in queued.iter().take(CONTEXT_QUEUED) {
-            let _ = writeln!(s, "{}", BoardItem::from_note(n, &idx).short());
-        }
+        board_rows(&mut s, &queued.iter().map(|n| short(n)).collect::<Vec<_>>(), CONTEXT_QUEUED, "queued", "breadcrumb backlog");
     }
     s.push_str(&crate::question::digest_lines(&items));
     s

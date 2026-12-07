@@ -385,28 +385,63 @@ fn chars(s: &str) -> usize {
 /// `lines` (row or header, each with its newline) within `room` chars: the rows that fit in order, a header only above a
 /// row that stays, then `+N more, <hint>` for the rest and the `hidden` rows `lines` never had. All of them when they fit.
 fn fit_rows(lines: &[(bool, String)], room: usize, hidden: usize, hint: &str) -> String {
-    let more = |k: usize| if k == 0 { String::new() } else { format!("+{k} more, {hint}\n") };
-    let all: String = lines.iter().map(|(_, l)| l.as_str()).collect();
-    if chars(&all) + chars(&more(hidden)) <= room {
-        return all + &more(hidden);
+    struct Section<'a> {
+        head: &'a str,
+        rows: Vec<&'a str>,
+        fold: Option<(usize, &'a str)>,
     }
-    let rows = lines.iter().filter(|(row, _)| *row).count();
-    let room = room.saturating_sub(chars(&more(rows + hidden)));
-    let (mut out, mut header, mut kept) = (String::new(), "", 0);
+    let mut secs = vec![Section { head: "", rows: vec![], fold: None }];
     for (row, l) in lines {
-        if !row {
-            header = l;
-            continue;
+        let fold = l.strip_prefix('+').and_then(|r| r.split_once(" more ")).and_then(|(n, rest)| Some((n.parse::<usize>().ok()?, rest)));
+        let last = secs.len() - 1;
+        match (row, fold) {
+            (true, _) => secs[last].rows.push(l),
+            (false, Some(f)) => secs[last].fold = Some(f),
+            (false, None) => secs.push(Section { head: l, rows: vec![], fold: None }),
         }
-        if chars(&out) + chars(header) + chars(l) > room {
-            break;
-        }
-        out.push_str(header);
-        out.push_str(l);
-        header = "";
-        kept += 1;
     }
-    out + &more(rows - kept + hidden)
+    let fold_line = |s: &Section, cut: usize| match s.fold {
+        Some((n, rest)) if n + cut > 0 => format!("+{} more {rest}", n + cut),
+        _ => String::new(),
+    };
+    let more = |k: usize| if k == 0 { String::new() } else { format!("+{k} more, {hint}\n") };
+    let loose = |kept: &[usize]| secs.iter().zip(kept).filter(|(s, _)| s.fold.is_none()).map(|(s, k)| s.rows.len() - k).sum::<usize>();
+    let render = |kept: &[usize]| {
+        let mut out = String::new();
+        for (s, &k) in secs.iter().zip(kept) {
+            if k > 0 {
+                out.push_str(s.head);
+                s.rows[..k].iter().for_each(|r| out.push_str(r));
+            }
+            out.push_str(&fold_line(s, s.rows.len() - k));
+        }
+        out + &more(loose(kept) + hidden)
+    };
+    let all: Vec<usize> = secs.iter().map(|s| s.rows.len()).collect();
+    let full = render(&all);
+    if chars(&full) <= room {
+        return full;
+    }
+    let none = vec![0; secs.len()];
+    let mut left = room.saturating_sub(chars(&render(&none)));
+    let mut kept = none;
+    let mut stuck = vec![false; secs.len()];
+    while stuck.iter().any(|s| !s) {
+        for (i, s) in secs.iter().enumerate() {
+            if stuck[i] || kept[i] == s.rows.len() {
+                stuck[i] = true;
+                continue;
+            }
+            let cost = chars(s.rows[kept[i]]) + if kept[i] == 0 { chars(s.head) } else { 0 };
+            if cost > left {
+                stuck[i] = true;
+                continue;
+            }
+            left -= cost;
+            kept[i] += 1;
+        }
+    }
+    render(&kept)
 }
 
 /// The digest from its blocks in their default order, the ones named by `order` in that order. A block with no name is
@@ -636,8 +671,7 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     let todos_head = if todo_rows.is_empty() { "" } else { "Todos:\n" };
     let rows_size = |rows: &[(bool, String)]| rows.iter().map(|(_, l)| chars(l)).sum::<usize>();
     let need_t = if listed("todos") { rows_size(&todo_rows) } else { 0 };
-    let hidden_b = crate::backlog::context_hidden(&items);
-    let need_b = if listed("backlog") { rows_size(&board_rows) + if hidden_b > 0 { chars(&format!("+{hidden_b} more, breadcrumb backlog\n")) } else { 0 } } else { 0 };
+    let need_b = if listed("backlog") { chars(&fit_rows(&board_rows, usize::MAX, 0, "breadcrumb backlog")) } else { 0 };
     // What a digest over budget gives up first: pin lines down to a third of the budget, then todo and board rows, then
     // the handoff text below HANDOFF_MIN, so the hook's cut at the budget never takes the lines that ask the agent to
     // act, which come after them.
@@ -666,7 +700,7 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         (pins, t, b)
     };
     let todos = format!("{todos_head}{}", fit_rows(&todo_rows, room_t, 0, "breadcrumb list -k todo"));
-    let backlog = format!("{board_head}{}{backlog_tail}", fit_rows(&board_rows, room_b, hidden_b, "breadcrumb backlog"));
+    let backlog = format!("{board_head}{}{backlog_tail}", fit_rows(&board_rows, room_b, 0, "breadcrumb backlog"));
     let parts = [("workflows", &workflows), ("pins", &pins), ("handoffs", &others), ("prefs", &prefs_text), ("machine", &machine_text), ("landing", &landing), ("todos", &todos), ("backlog", &backlog), ("recent", &global_more)];
     let fixed = chars(&head) + chars(no_notes) + chars(&judge) + chars(&answered) + chars(&review) + parts.iter().filter(|(n, _)| listed(n)).map(|(_, s)| chars(s)).sum::<usize>();
     let mut left = budget.saturating_sub(fixed);
