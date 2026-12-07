@@ -27,6 +27,9 @@ pub const SUMMARY_MAX: usize = 120;
 const HANDOFF_MIN: usize = 800;
 const HANDOFF_MAX: usize = 3500;
 const RECENT_RESERVE: usize = 800;
+/// The least room the board rows get, in chars, or a fifth of the budget when that is more, so a busy project's digest
+/// still lists the work in progress.
+const BACKLOG_FLOOR: usize = 1200;
 /// Prefs from before `said` existed are never marked. Most of them quote the user in their body, in forms no check can
 /// tell from a paraphrase, so a mark on them would be a false claim. Bump this to the day the feature lands.
 const SAID_SINCE: &str = "2026-11-01";
@@ -252,7 +255,23 @@ fn handoff_text(h: &Note) -> String {
 }
 
 /// `mine` marks the handoff of the session reading the digest, which leads even when a newer one exists.
-fn handoff_section(h: &Note, commits: &str, stale_days: u64, max: usize, mine: bool) -> String {
+/// The first bare mention of each item the handoff names by id gets its state, `yhgzfkzy [queued]`, so a reader can tell
+/// done, half done and untouched apart without a get.
+fn with_states(text: &str, h: &Note, all: &[Note]) -> String {
+    let mut out = text.to_string();
+    for n in lifecycle::named_items(h, all) {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-');
+        let hit = out.match_indices(n.id.as_str()).map(|(i, _)| i).find(|&i| !word(out[..i].chars().next_back()) && !word(out[i + n.id.len()..].chars().next()));
+        if let Some(i) = hit
+            && !out[i + n.id.len()..].starts_with(" [")
+        {
+            out.insert_str(i + n.id.len(), &format!(" [{}]", crate::backlog::state(n)));
+        }
+    }
+    out
+}
+
+fn handoff_section(h: &Note, all: &[Note], commits: &str, stale_days: u64, max: usize, mine: bool) -> String {
     let prev = h.links.iter().find(|l| l.rel == SUPERSEDES).map(|l| format!(", previous {}", l.to)).unwrap_or_default();
     let quiet = crate::util::now() - h.updated;
     let fresh = if quiet > chrono::Duration::hours(lifecycle::HANDOFF_FRESH_HOURS) {
@@ -260,8 +279,9 @@ fn handoff_section(h: &Note, commits: &str, stale_days: u64, max: usize, mine: b
     } else {
         commits.to_string()
     };
-    let head = format!(
-        "Latest handoff {} ({}{}{}{prev}{fresh}): {}{}
+    let elsewhere = lifecycle::other_machine(h).map(|m| format!(", written on {m}, run ids and paths in it may be dead here")).unwrap_or_default();
+    let mut head = format!(
+        "Latest handoff {} ({}{}{}{prev}{fresh}{elsewhere}): {}{}
 ",
         h.handle(),
         if mine { "yours, " } else { "" },
@@ -270,8 +290,16 @@ fn handoff_section(h: &Note, commits: &str, stale_days: u64, max: usize, mine: b
         short_title(&h.title),
         crate::recall::stale_mark(h, stale_days)
     );
-    let body = compact_text(&handoff_text(h), &h.id, max.saturating_sub(head.chars().count()));
-    format!("{head}{body}")
+    let text = with_states(&handoff_text(h), h, all);
+    let body = compact_text(&text, &h.id, max.saturating_sub(head.chars().count()));
+    match lifecycle::next_line(h).filter(|next| !body.contains(next.as_str())) {
+        Some(next) => {
+            let _ = writeln!(head, "Next: {next}");
+            let body = compact_text(&text, &h.id, max.saturating_sub(head.chars().count()));
+            format!("{head}{body}")
+        }
+        None => format!("{head}{body}"),
+    }
 }
 
 /// The live handoffs beside the latest that the digest names. Old ones leave unless pinned, or legacy notes would pile up.
@@ -382,14 +410,22 @@ fn trim_to_budget(head: &str, mut blocks: Vec<(Option<&'static str>, String)>, o
     if chars(&text) <= budget {
         return text;
     }
-    let note = format!("[cut to fit digest_budget = {budget}, lines are missing, `breadcrumb config set digest_budget <chars>` gives the digest more room]\n");
-    let room = budget.saturating_sub(chars(&note));
+    let note = |cut: &[&str]| {
+        let from = if cut.is_empty() { String::new() } else { format!(" from {}", cut.join(", ")) };
+        format!("[cut to fit digest_budget = {budget}, lines are missing{from}, `breadcrumb config set digest_budget <chars>` gives the digest more room]\n")
+    };
+    let mut cut: Vec<&str> = vec![];
     for name in GIVE_UP {
         let Some(i) = blocks.iter().position(|(n, _)| *n == Some(name)) else { continue };
         loop {
             let text = assemble(head.to_string(), blocks.clone(), order);
+            let mut named = cut.clone();
+            if !named.contains(&name) {
+                named.push(name);
+            }
+            let room = budget.saturating_sub(chars(&note(&named)));
             if chars(&text) <= room {
-                return text + &note;
+                return text + &note(&cut);
             }
             // The board block ends with the answers that arrived, how many more did, and a review line, those ask the
             // agent to act too.
@@ -397,6 +433,9 @@ fn trim_to_budget(head: &str, mut blocks: Vec<(Option<&'static str>, String)>, o
             let mut lines: Vec<&str> = blocks[i].1.split_inclusive('\n').collect();
             let Some(last) = lines.iter().rposition(|l| !act(l)) else { break };
             lines.remove(last);
+            if !cut.contains(&name) {
+                cut.push(name);
+            }
             // A heading left without rows goes too. The latest handoff opens with its title, not a heading.
             if name != "handoff" && last > 0 && lines[last - 1].trim_end().ends_with(':') && lines.get(last).is_none_or(|l| act(l)) {
                 lines.remove(last - 1);
@@ -404,7 +443,7 @@ fn trim_to_budget(head: &str, mut blocks: Vec<(Option<&'static str>, String)>, o
             blocks[i].1 = lines.concat();
         }
     }
-    assemble(head.to_string(), blocks, order) + &note
+    assemble(head.to_string(), blocks, order) + &note(&cut)
 }
 
 /// Compact digest agents read at session start.
@@ -569,9 +608,12 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         let always = [head.as_str(), no_notes, &judge, &answered, &review];
         let blocks = [("workflows", workflows.as_str()), ("handoffs", &others), ("prefs", &prefs_text), ("machine", &machine_text), ("landing", &landing), ("todos", todos_head), ("backlog", &board_head), ("backlog", &backlog_tail), ("recent", &global_more)];
         let kept = always.into_iter().map(chars).sum::<usize>() + blocks.iter().filter(|(n, _)| listed(n)).map(|(_, s)| chars(s)).sum::<usize>();
-        let floor = lead.map_or(0, |h| chars(&handoff_section(h, &commits(h), days, HANDOFF_MIN, mine(h))));
+        let floor = lead.map_or(0, |h| chars(&handoff_section(h, &all, &commits(h), days, HANDOFF_MIN, mine(h))));
+        let floor_b = need_b.min(BACKLOG_FLOOR.min(budget / 4).max(budget / 5));
+        // Pins give way to the backlog floor down to an eighth of the budget, prefs and others go in the final trim.
+        let least_pins = (budget / 3).min(budget.saturating_sub(kept + floor + floor_b)).max(budget / 8);
         let pins = match listed("pins") {
-            true if kept + chars(&pins) + floor + need_t + need_b > budget => pins_section(&notes, project, days, budget.saturating_sub(kept + floor + need_t + need_b).clamp(budget / 3, budget / 2)),
+            true if kept + chars(&pins) + floor + need_t + need_b > budget => pins_section(&notes, project, days, budget.saturating_sub(kept + floor + need_t + need_b).clamp(least_pins, budget / 2)),
             true => pins,
             false => String::new(),
         };
@@ -583,6 +625,7 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
             (_, b) if b <= half => (room - b, b),
             _ => (half, room - half),
         };
+        let (t, b) = if b < floor_b { (t.min(room.saturating_sub(floor_b)), floor_b) } else { (t, b) };
         (pins, t, b)
     };
     let todos = format!("{todos_head}{}", fit_rows(&todo_rows, room_t, 0, "breadcrumb list -k todo"));
@@ -593,8 +636,8 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     let handoff = match lead {
         Some(h) => {
             let reserve = RECENT_RESERVE.min(recent_rows.iter().map(|r| chars(r)).sum());
-            let full = handoff_section(h, &commits(h), days, left.saturating_sub(reserve).clamp(HANDOFF_MIN, HANDOFF_MAX), mine(h));
-            if chars(&full) <= left { full } else { handoff_section(h, &commits(h), days, left, mine(h)) }
+            let full = handoff_section(h, &all, &commits(h), days, left.saturating_sub(reserve).clamp(HANDOFF_MIN, HANDOFF_MAX), mine(h));
+            if chars(&full) <= left { full } else { handoff_section(h, &all, &commits(h), days, left, mine(h)) }
         }
         None => String::new(),
     };

@@ -592,6 +592,7 @@ impl Server {
                             Ok(format!("{}{}", crate::share::status_text(&x, &y), crate::share::pending_text(Path::new(&x.repo))))
                         }
                         "commit" => Ok(crate::share::commit_at(&v, repo.as_deref(), &cwd)?.text()),
+                        "resolve" => Ok(crate::share::resolve_at(repo.as_deref(), &cwd)?.text()),
                         "sync" => {
                             let (x, y) = crate::share::sync_at(&v, repo.as_deref(), &cwd, dry)?;
                             Ok(crate::share::status_text(&x, &y))
@@ -605,7 +606,7 @@ impl Server {
                             let r = crate::share::init(&v, s(a, "slug").as_deref(), repo.as_deref(), s(a, "auto").as_deref().unwrap_or("sync"), &cwd)?;
                             Ok(format!("{} {}/.breadcrumb for project {}\n{}", if r.created { "created" } else { "pushed into" }, r.repo, r.manifest.slug, r.push.text()))
                         }
-                        other => bail!("mode must be status, sync, pull, push, init or commit, got '{other}'"),
+                        other => bail!("mode must be status, sync, pull, push, init, commit or resolve, got '{other}'"),
                     }
                 }
                 other => bail!("action must be list, link, config, usage or share, got '{other}'"),
@@ -635,19 +636,15 @@ impl Server {
                         let saved = crate::workflow::save(&v, &paths, p.as_deref().filter(|p| *p != "global"), global, &cwd)?;
                         Ok(crate::workflow::save_text(&saved))
                     }
-                    act @ ("install" | "status") => {
-                        let slug = crate::workflow::resolve_project(&v, s(a, "project").as_deref(), &cwd)?;
-                        let dir = crate::workflow::target_dir(&v, &slug, s(a, "to").map(PathBuf::from).as_deref(), &cwd)?;
-                        if act == "install" {
-                            Ok(crate::workflow::install_text(&crate::workflow::install(&v, &slug, &dir, b(a, "force"))?))
-                        } else {
-                            Ok(crate::workflow::status_text(&dir, &crate::workflow::status(&v, &slug, &dir)?))
+                    act @ ("install" | "status" | "sync") => {
+                        let to = s(a, "to").map(PathBuf::from);
+                        let (slug, dir) = crate::workflow::resolve_target(&v, s(a, "project").as_deref(), b(a, "global"), to.as_deref(), &cwd)?;
+                        let slug = slug.as_deref();
+                        match act {
+                            "install" => Ok(crate::workflow::install_text(&crate::workflow::install(&v, slug, &dir, b(a, "force"))?)),
+                            "status" => Ok(crate::workflow::status_text(&v, slug, &dir, &crate::workflow::status(&v, slug, &dir)?)),
+                            _ => Ok(crate::workflow::sync_text(&crate::workflow::sync(&v, slug, &dir, b(a, "force"), b(a, "commit"), &cwd)?)),
                         }
-                    }
-                    "sync" => {
-                        let slug = crate::workflow::resolve_project(&v, s(a, "project").as_deref(), &cwd)?;
-                        let dir = crate::workflow::target_dir(&v, &slug, s(a, "to").map(PathBuf::from).as_deref(), &cwd)?;
-                        Ok(crate::workflow::sync_text(&crate::workflow::sync(&v, &slug, &dir, b(a, "force"), b(a, "commit"), &cwd)?))
                     }
                     other => bail!("action must be list, save, install, status or sync, got '{other}'"),
                 }
@@ -750,7 +747,7 @@ fn move_req(a: &Map<String, Value>) -> Result<MoveReq> {
         Some("fail") => ("queued".to_string(), Some(backlog::Verdict::Fail(evidence.clone().unwrap_or_default()))),
         Some(other) => bail!("verdict is pass or fail, got '{other}'"),
     };
-    Ok(MoveReq { state, resolution: s(a, "resolution"), shipped_in: s(a, "shipped_in"), by: s(a, "by"), check, refs: strs(a, "refs"), steps: strs(a, "steps"), verdict, evidence, by_user: false, release_note: s(a, "release_note"), built_by: None, note: s(a, "note") })
+    Ok(MoveReq { state, resolution: s(a, "resolution"), shipped_in: s(a, "shipped_in"), by: s(a, "by"), check, refs: strs(a, "refs"), steps: strs(a, "steps"), verdict, evidence, by_user: false, release_note: s(a, "release_note"), built_by: None, note: s(a, "note"), evidence_files: strs(a, "evidence_files") })
 }
 
 fn move_reply(r: &backlog::MoveResult) -> String {
@@ -990,7 +987,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("project.link", r#"{"action": "link", "slug": "myproj", "path": "D:/dev/myproj"}"#),
     ("project.config", r#"{"action": "config", "key": "digest_budget", "value": "6000"}"#),
     ("project.usage", r#"{"action": "usage", "days": 7}"#),
-    ("project.share", r#"{"action": "share", "mode": "status|sync|pull|push|init|commit", "path": "D:/dev/myproj"}"#),
+    ("project.share", r#"{"action": "share", "mode": "status|sync|pull|push|init|commit|resolve", "path": "D:/dev/myproj"}"#),
     ("kinds", r#"{"define": {"name": "runbook", "fields": ["owner:string"]}}"#),
     ("workflow", r#"{"action": "list"}"#),
     ("workflow.save", r#"{"action": "save", "paths": ["flows/check.js"]}"#),
@@ -1239,6 +1236,7 @@ pub fn tool_defs() -> Vec<Value> {
             "steps": {"type": "array", "items": st(), "description": "what to try, user: prefix = user only"},
             "verdict": {"type": "string", "enum": ["pass", "fail"]},
             "evidence": st(),
+            "evidence_files": arr(),
             "release_note": st(),
             "refs": refs(),
             "by": st(),
@@ -1284,6 +1282,7 @@ pub fn tool_defs() -> Vec<Value> {
             "action": {"type": "string", "enum": ["list", "save", "install", "status", "sync"]},
             "paths": {"type": "array", "items": {"type": "string"}},
             "to": st(),
+            "global": bl(),
             "force": bl(),
             "commit": bl(),
         })), &[])),

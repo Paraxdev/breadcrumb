@@ -387,7 +387,7 @@ impl App {
         let v = self.vault()?;
         let b = body_obj(req)?;
         let by = Some(str_of(&b, "by").unwrap_or_else(|| "web".to_string()));
-        let rb = backlog::ReviewBy { by, evidence: str_of(&b, "evidence"), by_user: true };
+        let rb = backlog::ReviewBy { by, evidence: str_of(&b, "evidence"), by_user: true, evidence_files: vec![] };
         let r = if verdict == "pass" {
             backlog::review_pass(&v, id, rb)?
         } else {

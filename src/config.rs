@@ -38,6 +38,7 @@ const SETTINGS: &[Def] = &[
     Def { key: "build_root", about: "build dir prefix for `wt new`, slots are <build_root>pool-<n>, a fresh dir <build_root><name>, unset leases none", words: &[], project: true },
     Def { key: "worktree_pool", about: "warm build dirs `wt new` leases from, 0 gives each worktree a fresh one", words: &[], project: true },
     Def { key: "worktree_base", about: "branch worktrees start from and merge into, unset is the main checkout's branch", words: &[], project: true },
+    Def { key: "review_gate", about: "steps an item whose paths or commits touch a glob must pass with an evidence file, `glob=step` rules separated by `;`, like `src/ui/**=Rendered: screenshot at 1080p`", words: &[], project: true },
     Def { key: "adapt_threshold", about: "times sessions repeat a refused word or flag, from 2 or more sessions, before it is filed as a judgment by itself, 0 is off", words: &[], project: false },
     Def { key: "auto_commit", about: "commit every write to git", words: &[], project: false },
     Def { key: "lock_timeout_secs", about: "seconds a write waits for the vault lock", words: &[], project: false },
@@ -316,6 +317,19 @@ pub fn vault_problems(v: &Vault) -> Vec<String> {
         .collect()
 }
 
+/// `review_gate` as (glob, step) pairs, refused when a rule lacks its `=`, its glob or its step.
+pub fn gate_rules(text: &str) -> Result<Vec<(String, String)>> {
+    let mut out = vec![];
+    for rule in text.split(';').map(str::trim).filter(|r| !r.is_empty()) {
+        let Some((glob, step)) = rule.split_once('=').map(|(g, s)| (g.trim(), s.trim())).filter(|(g, s)| !g.is_empty() && !s.is_empty()) else {
+            bail!("review_gate rule '{rule}' is not `glob=step`, like `src/ui/**=Rendered: screenshot at 1080p`, got '{text}'");
+        };
+        let glob = crate::recall::normalize_globs(&[glob.to_string()])?.into_iter().next().unwrap_or_default();
+        out.push((glob, crate::util::one_line(step)));
+    }
+    Ok(out)
+}
+
 /// The least value of a number setting.
 fn floor(key: &str) -> u64 {
     match key {
@@ -328,6 +342,10 @@ fn floor(key: &str) -> u64 {
 /// What a value's type does not catch: a number below its floor, a digest_sections list that names a section twice or
 /// one that does not exist.
 fn check(key: &str, val: &toml::Value) -> Result<()> {
+    if key == "review_gate" {
+        let Some(rules) = val.as_str() else { bail!("review_gate takes text, `glob=step` rules separated by `;`") };
+        gate_rules(rules)?;
+    }
     if key == "digest_sections" {
         let Some(names) = val.as_str() else { bail!("digest_sections takes text, section names separated by commas") };
         crate::digest::parse_sections(names)?;

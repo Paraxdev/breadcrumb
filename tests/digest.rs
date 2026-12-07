@@ -309,7 +309,7 @@ fn a_digest_over_budget_cuts_todo_and_board_rows_first_and_keeps_the_lines_that_
         let (hidden_todos, hidden_items) = (more("breadcrumb list -k todo").expect(&d), more("breadcrumb backlog").unwrap_or(0));
         assert!(hidden_items > 0 || budget == 6000, "{d}");
         assert_eq!(todos + hidden_todos, 60, "{d}");
-        assert_eq!(d.lines().filter(|l| l.contains(" feature p2 Feature ") || l.contains(" task p2 Pick the palette")).count() + hidden_items, 13, "12 in progress and 1 queued: {d}");
+        assert_eq!(d.lines().filter(|l| l.contains(" feature p2 Feature ") || l.contains(" task p2 Pick the palette") || l.contains(" Thing to check")).count() + hidden_items, 14, "12 in progress, 1 in review and 1 queued: {d}");
         assert!(d.find("+").unwrap() < d.find("answer arrived on").unwrap() && d.find("answer arrived on").unwrap() < d.find("Review: 1 waiting").unwrap(), "{d}");
     }
     let wide = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(20000), ..Default::default() }).unwrap();
@@ -338,7 +338,8 @@ fn a_digest_filled_by_pins_and_handoffs_still_fits_and_keeps_the_lines_that_ask_
         assert!(d.chars().count() <= budget, "{budget}: {} chars\n{d}", d.chars().count());
         assert_eq!(breadcrumb::hooks::cap(d.trim_end(), budget), d.trim_end(), "the hook has nothing to cut");
         assert!(d.contains("Review: 1 waiting for an agent check") && d.starts_with("breadcrumb context: app"), "{budget}: {d}");
-        assert!(budget == 1500 || d.ends_with(&format!("[cut to fit digest_budget = {budget}, lines are missing, `breadcrumb config set digest_budget <chars>` gives the digest more room]\n")), "{budget}: {d}");
+        let foot = d.lines().last().unwrap_or_default();
+        assert!(budget == 1500 || (foot.starts_with(&format!("[cut to fit digest_budget = {budget}, lines are missing from ")) && foot.ends_with("gives the digest more room]")), "{budget}: {d}");
     }
     let wide = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(20000), ..Default::default() }).unwrap();
     assert!(!wide.contains("[cut to fit") && wide.contains("Decision 11") && wide.contains("Todo 19"), "{wide}");
@@ -437,4 +438,60 @@ fn pins_past_the_budget_keep_a_few_words_each() {
     assert!(ctx.chars().count() <= digest::DIGEST_BUDGET, "{} chars", ctx.chars().count());
     let over = ctx.lines().find(|l| l.contains(" more pinned: ")).expect("an overflow line");
     assert!(over.contains(" (Rule ") && over.contains(" keeps the)"), "{over}");
+}
+
+#[test]
+fn a_handoff_from_another_machine_says_so_and_leads_with_its_next_step_and_item_states() {
+    let (_d, v) = common::vault();
+    let item = common::add(&v, "Port the loader", "task", Some("app"), &[("state", "queued")]);
+    let body = format!("Working on {} now.\n\n{}\n\n## Next\n\nRun the migration on staging.", item.id, "Long story of the day. ".repeat(400));
+    let mut h = ops::add(&v, AddReq { title: "Evening state".into(), kind: Some("handoff".into()), project: Some("app".into()), body: Some(body), ..Default::default() }).unwrap();
+    let ctx = ops::context(&v, Some("app"), 10).unwrap();
+    assert!(!ctx.contains("written on"), "this machine wrote it: {ctx}");
+
+    h.set_field("written_on", Value::String("old-laptop".into()));
+    v.write_note(&mut h).unwrap();
+    let ctx = ops::context(&v, Some("app"), 10).unwrap();
+    let lead = ctx.lines().find(|l| l.starts_with("Latest handoff")).unwrap();
+    assert!(lead.contains("written on old-laptop, run ids and paths in it may be dead here"), "{lead}");
+    assert!(ctx.contains("\nNext: Run the migration on staging.\n"), "the next step survives the cut: {ctx}");
+    let short = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(2500), ..Default::default() }).unwrap();
+    assert!(short.contains("Next: Run the migration on staging."), "{short}");
+    assert!(ctx.contains(&format!("Working on {} [queued] now.", item.id)), "{ctx}");
+}
+
+#[test]
+fn the_board_lists_recent_work_first_names_review_and_marks_released_items_resumable() {
+    let (_d, v) = common::vault();
+    let old = common::add(&v, "Older work", "task", Some("app"), &[("state", "in-progress")]);
+    tick();
+    let new = common::add(&v, "Newer work", "task", Some("app"), &[("state", "in-progress")]);
+    let rev = common::add(&v, "Built thing", "feature", Some("app"), &[]);
+    breadcrumb::backlog::move_item(&v, &rev.id, breadcrumb::backlog::MoveReq { state: "review".into(), steps: vec!["Run it".into()], by: Some("builder".into()), ..Default::default() }).unwrap();
+    let back = common::add(&v, "Half done", "task", Some("app"), &[]);
+    breadcrumb::backlog::claim(&v, &back.id, "s1", false).unwrap();
+    breadcrumb::backlog::release(&v, &back.id, "s1", &breadcrumb::backlog::ReleaseOpts { force: true, keep_state: false, note: Some("parser half written".into()) }).unwrap();
+
+    let ctx = ops::context(&v, Some("app"), 10).unwrap();
+    let (n, o) = (ctx.find(&new.id).unwrap(), ctx.find(&old.id).unwrap());
+    assert!(n < o, "the latest activity first: {ctx}");
+    assert!(ctx.contains("In review:") && ctx.contains(&rev.id) && ctx.contains("built by builder"), "{ctx}");
+    let line = ctx.lines().find(|l| l.contains(&back.id)).unwrap();
+    assert!(line.contains("[resumable, "), "{line}");
+}
+
+#[test]
+fn many_long_pins_leave_the_board_room_for_the_work_in_progress() {
+    let (_d, v) = common::vault();
+    for i in 0..30 {
+        let n = common::add(&v, &format!("Pinned rule {i:02} {}", "that every session must know about ".repeat(4)), "decision", Some("app"), &[]);
+        pin(&v, &n.id);
+    }
+    for i in 0..6 {
+        common::add(&v, &format!("Work item {i} being built"), "task", Some("app"), &[("state", "in-progress")]);
+    }
+    let d = digest::context_with(&v, Some("app"), ContextOpts { budget: Some(4000), ..Default::default() }).unwrap();
+    let rows = d.lines().filter(|l| l.contains("Work item ")).count();
+    assert!(rows >= 4, "{d}");
+    assert!(d.contains("Pinned rule"), "pins still show: {d}");
 }

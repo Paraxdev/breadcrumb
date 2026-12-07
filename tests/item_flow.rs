@@ -21,7 +21,7 @@ fn to_review(v: &Vault, id: &str, who: &str, steps: &[&str]) -> backlog::MoveRes
 }
 
 fn pass(who: &str, evidence: &str) -> ReviewBy {
-    ReviewBy { by: Some(who.into()), evidence: Some(evidence.into()), by_user: false }
+    ReviewBy { by: Some(who.into()), evidence: Some(evidence.into()), by_user: false, evidence_files: vec![] }
 }
 
 fn agents(v: &mut Vault) {
@@ -123,7 +123,7 @@ fn a_reviewer_subagent_names_its_role_and_the_builder_stays_refused() {
     to_review(&v, &a.id, "a7", &["run it"]);
     let e = backlog::review_pass(&v, &a.id, pass("a7", "ran it")).unwrap_err().to_string();
     assert!(e.contains("--by a7/reviewer") && e.contains("--evidence"), "{e}");
-    let e = backlog::review_pass(&v, &a.id, ReviewBy { by: Some("b3".into()), evidence: None, by_user: false }).unwrap_err().to_string();
+    let e = backlog::review_pass(&v, &a.id, ReviewBy { by: Some("b3".into()), evidence: None, by_user: false, evidence_files: vec![] }).unwrap_err().to_string();
     assert!(e.contains("--by") && e.contains("--evidence"), "{e}");
     let r = backlog::review_pass(&v, &a.id, pass("a7/reviewer", "ran it, it works")).unwrap();
     assert_eq!(r.to, "done");
@@ -142,7 +142,7 @@ fn a_check_split_between_two_reviewers_is_recorded_per_step() {
     assert!(r.note.body.contains("review passed steps 1: engine tests pass"), "{}", r.note.body);
 
     let (ok, out, _) = crumb(&v, &["review", "-p", "app"]);
-    assert!(ok && out.contains("checked: 1. engine half (by b3)") && out.contains("2. ui half"), "{out}");
+    assert!(ok && out.contains("checked: 1. engine half (by b3: engine tests pass)") && out.contains("2. ui half"), "{out}");
 
     let (ok, out, err) = crumb(&v, &["review", "pass", &a.id, "--steps", "2", "--by", "c4", "--evidence", "clicked through the ui"]);
     assert!(ok, "{out}{err}");

@@ -538,6 +538,11 @@ fn section_end(lines: &[&str], start: usize) -> usize {
 }
 
 /// The body without its History section, and that section.
+/// Whether the item's history shows a claim that was given up, so a queued item is half done rather than untouched.
+pub fn was_released(n: &Note) -> bool {
+    split_history(&n.body).1.is_some_and(|h| h.lines().any(|l| l.contains(": released")))
+}
+
 pub fn split_history(body: &str) -> (String, Option<String>) {
     let lines: Vec<&str> = body.lines().collect();
     let Some(start) = lines.iter().position(|l| history_heading(l)) else {
@@ -698,9 +703,12 @@ pub struct BoardItem {
     /// The machine the claim was taken on, when not this one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
-    /// The last paragraph appended to an item in progress or review, who wrote it and its start.
+    /// The last paragraph appended to an item in progress, review or queued (a released half done one), who wrote it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<String>,
+    /// Queued again after someone worked on it, its appended notes say how far it got.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resumable: bool,
     /// Since the last write or claim, like 45m, 3h, 2d.
     pub age: String,
     /// The branch or run ref of a queued item being built.
@@ -736,7 +744,8 @@ impl BoardItem {
             assignee: assignee(n),
             holder: holder_name(n),
             machine: claim_machine_elsewhere(n),
-            last_progress: matches!(state(n).as_str(), "in-progress" | "review").then(|| last_progress(n)).flatten(),
+            last_progress: matches!(state(n).as_str(), "in-progress" | "review" | "queued").then(|| last_progress(n)).flatten(),
+            resumable: state(n) == "queued" && was_released(n),
             age: crate::util::short_age(&last_activity(n)),
             building: being_built(n),
             claimed: str_field(n, CLAIMED_KEY),
@@ -805,6 +814,7 @@ impl BoardItem {
             (None, _, Some(_)) if self.abandoned => format!(" {} (next offers it)", self.age),
             (None, "in-progress", Some(_)) => format!(" {}", self.age),
             (None, "in-progress", None) => format!(" (no owner) {}", self.age),
+            (None, "queued", _) if self.resumable => format!(" [resumable, {}]", self.age),
             _ => String::new(),
         }
     }
@@ -1120,6 +1130,8 @@ pub struct MoveReq {
     pub built_by: Option<String>,
     /// A paragraph appended to the item with the move, stamped like `append`.
     pub note: Option<String>,
+    /// Files that show the check, absolute paths, recorded with their sha256 on the steps a pass ticks.
+    pub evidence_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1178,7 +1190,7 @@ fn is_met(c: &str) -> bool {
 
 /// Marks the chosen criteria `[x]`. Returns how many changed. With `keep_user` (a session where agents review) `all`
 /// leaves the `user:` steps open and naming an open one is refused.
-fn apply_check(n: &mut Note, which: &Check, keep_user: bool) -> Result<usize> {
+fn apply_check(n: &mut Note, which: &Check, keep_user: bool, keep_gate: bool) -> Result<usize> {
     let Some(Value::Sequence(items)) = n.field("acceptance").cloned() else {
         if *which == Check::All {
             return Ok(0);
@@ -1196,6 +1208,12 @@ fn apply_check(n: &mut Note, which: &Check, keep_user: bool) -> Result<usize> {
     {
         bail!("step {i} of {} is the user's ({c}), only the user ticks it, {USER_PLACES}, tick the other steps by number", n.id);
     }
+    if let Check::Some(ix) = which
+        && keep_gate
+        && let Some((i, c)) = open_gate_steps(n).into_iter().find(|(i, _)| ix.contains(i))
+    {
+        bail!("step {i} of {} is a review_gate step ({c}), {}", n.id, gate_how(&n.id, i));
+    }
     let mut changed = 0;
     let out: Vec<Value> = items
         .into_iter()
@@ -1206,7 +1224,7 @@ fn apply_check(n: &mut Note, which: &Check, keep_user: bool) -> Result<usize> {
                 Check::Some(ix) => ix.contains(&(i + 1)),
             };
             match yaml_scalar_string(&v) {
-                Some(c) if want && !is_met(&c) && !(keep_user && is_user_step(&c)) => {
+                Some(c) if want && !is_met(&c) && !(keep_user && is_user_step(&c)) && !(keep_gate && is_gate_step(&c)) => {
                     changed += 1;
                     let t = c.trim_start();
                     let t = t.strip_prefix("[ ]").unwrap_or(t).trim_start();
@@ -1239,7 +1257,7 @@ pub fn check_as(v: &Vault, id: &str, which: &Check, by_user: bool) -> Result<Che
     let mut n = get_item(v, id)?;
     let keep_user = !by_user && crate::config::agent_review(v, n.project.as_deref());
     let open_before = unmet_numbered(&n);
-    if apply_check(&mut n, which, keep_user)? > 0 {
+    if apply_check(&mut n, which, keep_user, !by_user)? > 0 {
         save(v, &mut n, "check")?;
     }
     let open_after: Vec<usize> = unmet_numbered(&n).into_iter().map(|(i, _)| i).collect();
@@ -1301,6 +1319,78 @@ pub fn close_hold(v: &Vault, n: &Note, by_user: bool) -> Option<String> {
         .map(|why| format!("{} is in review and {why}", n.id))
         .or_else(|| user_hold(v, n, by_user).map(|why| format!("{} {why}", n.id)))
         .or_else(|| skip_hold(v, n, by_user))
+        .or_else(|| gate_hold(n, by_user))
+}
+
+pub const GATE_PREFIX: &str = "gate:";
+
+/// A step a `review_gate` rule added, only a pass that names it and brings an evidence file ticks it.
+pub fn is_gate_step(c: &str) -> bool {
+    criterion_text(c).get(..GATE_PREFIX.len()).is_some_and(|h| h.eq_ignore_ascii_case(GATE_PREFIX))
+}
+
+pub fn open_gate_steps(n: &Note) -> Vec<(usize, String)> {
+    unmet_numbered(n).into_iter().filter(|(_, c)| is_gate_step(c)).map(|(i, c)| (i, criterion_text(&c).to_string())).collect()
+}
+
+fn gate_how(id: &str, at: usize) -> String {
+    format!("a pass that names it with an evidence file ticks it: `breadcrumb review pass {id} --steps {at} --by <name> --evidence \"what you saw\" --evidence-file <screenshot>` (MCP move verdict pass, check \"{at}\", evidence_files)")
+}
+
+fn gate_hold(n: &Note, by_user: bool) -> Option<String> {
+    let (at, step) = open_gate_steps(n).into_iter().next().filter(|_| !by_user)?;
+    Some(format!("{} has gate step {at} not ticked ({step}), {}", n.id, gate_how(&n.id, at)))
+}
+
+/// The files the commits in an item's `commit:` refs changed, read in the project's checkout, empty when unknown.
+fn commit_files(v: &Vault, n: &Note) -> Vec<String> {
+    let shas: Vec<String> = n.refs().iter().filter_map(|r| r.strip_prefix("commit:").map(str::to_string)).take(5).collect();
+    let Some(dir) = shas.first().and(n.project.as_deref()).and_then(|p| v.load_project(p).ok().flatten()).and_then(|p| crate::digest::checkout(&p, None)) else { return vec![] };
+    shas.iter()
+        .filter_map(|sha| crate::git::run(&dir, &["show", "--name-only", "--format=", sha]).ok().filter(|o| o.status.success()))
+        .flat_map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>())
+        .collect()
+}
+
+/// The `gate:` steps the project's `review_gate` rules ask of an item whose path globs or commits touch their globs.
+pub fn gate_steps(v: &Vault, n: &Note) -> Vec<String> {
+    let Some(text) = crate::config::effective(v, n.project.as_deref()).review_gate else { return vec![] };
+    let rules = crate::config::gate_rules(&text).unwrap_or_default();
+    if rules.is_empty() {
+        return vec![];
+    }
+    let mut touched = n.path_globs();
+    touched.extend(commit_files(v, n));
+    let mut out: Vec<String> = vec![];
+    for (glob, step) in rules {
+        let step = format!("{GATE_PREFIX} {step}");
+        if touched.iter().any(|t| crate::recall::glob_match(&glob, t) || crate::recall::glob_match(t, &glob)) && !out.contains(&step) {
+            out.push(step);
+        }
+    }
+    out
+}
+
+/// Adds the gate steps the item lacks as open steps, a ticked one stays ticked. Returns how many it added.
+fn add_gate_steps(n: &mut Note, gated: &[String]) -> usize {
+    let have: Vec<String> = match n.field("acceptance") {
+        Some(Value::Sequence(s)) => s.iter().filter_map(yaml_scalar_string).map(|c| criterion_text(&c).to_ascii_lowercase()).collect(),
+        _ => vec![],
+    };
+    let missing: Vec<String> = gated.iter().filter(|g| !have.contains(&g.to_ascii_lowercase())).cloned().collect();
+    if missing.is_empty() { 0 } else { add_steps(n, &missing) }
+}
+
+/// Reads each evidence file, refused when one is missing, as (absolute path, sha256).
+fn evidence_files(paths: &[String]) -> Result<Vec<(String, String)>> {
+    paths
+        .iter()
+        .map(|p| {
+            let abs = crate::util::absolutize(std::path::Path::new(p.trim()));
+            let bytes = std::fs::read(&abs).map_err(|e| anyhow::anyhow!("evidence file {} cannot be read ({e}), give a file that shows the check", crate::util::path_str(&abs)))?;
+            Ok((crate::util::path_str(&abs), crate::util::sha256_hex(&bytes)))
+        })
+        .collect()
 }
 
 /// Why a session's edit of the acceptance list does not hold where agents review: it ticks a `user:` step, or drops
@@ -1370,7 +1460,7 @@ fn replace_open_steps(n: &mut Note, steps: &[String], keep_user: bool) -> (usize
         let kept: Vec<Value> = items
             .into_iter()
             .filter(|v| match yaml_scalar_string(v) {
-                Some(c) if !is_met(&c) && !(keep_user && is_user_step(&c)) && !wanted.contains(&criterion_text(&c).to_ascii_lowercase()) => {
+                Some(c) if !is_met(&c) && !(keep_user && is_user_step(&c)) && !is_gate_step(&c) && !wanted.contains(&criterion_text(&c).to_ascii_lowercase()) => {
                     dropped += 1;
                     false
                 }
@@ -1421,7 +1511,7 @@ fn user_step_forms(steps: &[String]) -> (Vec<String>, Vec<String>) {
 /// Who ticked each step on a pass, kept as `{step, by, on}` rows so `review` can name them.
 const CHECKED_BY_KEY: &str = "checked_by";
 
-fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str) {
+fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str, evidence: Option<&str>, files: &[(String, String)]) {
     let still: Vec<usize> = unmet_numbered(n).into_iter().map(|(i, _)| i).collect();
     let ticked: Vec<String> = open_before.iter().filter(|(i, _)| !still.contains(i)).map(|(_, c)| criterion_text(c).to_string()).collect();
     if ticked.is_empty() {
@@ -1437,6 +1527,21 @@ fn record_checks(n: &mut Note, open_before: &[(usize, String)], by: &str) {
         m.insert("step".into(), Value::String(t));
         m.insert("by".into(), Value::String(by.to_string()));
         m.insert("on".into(), Value::String(on.clone()));
+        if let Some(e) = evidence {
+            m.insert("evidence".into(), Value::String(e.to_string()));
+        }
+        if !files.is_empty() {
+            let fs: Vec<Value> = files
+                .iter()
+                .map(|(p, h)| {
+                    let mut f = serde_yaml::Mapping::new();
+                    f.insert("path".into(), Value::String(p.clone()));
+                    f.insert("sha256".into(), Value::String(h.clone()));
+                    Value::Mapping(f)
+                })
+                .collect();
+            m.insert("files".into(), Value::Sequence(fs));
+        }
         rows.push(Value::Mapping(m));
     }
     n.set_field(CHECKED_BY_KEY, Value::Sequence(rows));
@@ -1460,7 +1565,11 @@ pub fn checked_steps(n: &Note) -> Vec<CheckedStep> {
             }
             let step = criterion_text(&c).to_string();
             let row = rows.iter().rev().find(|r| checked_row_step(r).is_some_and(|s| s.eq_ignore_ascii_case(&step)))?;
-            Some(CheckedStep { position: i + 1, step, by: row.get("by").and_then(yaml_scalar_string).unwrap_or_default() })
+            let files = match row.get("files") {
+                Some(Value::Sequence(fs)) => fs.iter().filter_map(|f| f.get("path").and_then(yaml_scalar_string)).collect(),
+                _ => vec![],
+            };
+            Some(CheckedStep { position: i + 1, step, by: row.get("by").and_then(yaml_scalar_string).unwrap_or_default(), evidence: row.get("evidence").and_then(yaml_scalar_string), files })
         })
         .collect()
 }
@@ -1470,6 +1579,25 @@ pub struct CheckedStep {
     pub position: usize,
     pub step: String,
     pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl CheckedStep {
+    /// `2. Rendered at 4k (by rev1: hud fits, files D:/shots/4k.png)`
+    pub fn text(&self) -> String {
+        let mut said = vec![];
+        if let Some(e) = &self.evidence {
+            said.push(crate::util::truncate_chars(&crate::util::one_line(e), 120));
+        }
+        if !self.files.is_empty() {
+            said.push(format!("files {}", self.files.join(" ")));
+        }
+        let said = if said.is_empty() { String::new() } else { format!(": {}", said.join(", ")) };
+        format!("{}. {} (by {}{said})", self.position, self.step, self.by)
+    }
 }
 
 pub const REVIEWER_ROLE: &str = "reviewer";
@@ -1684,7 +1812,7 @@ pub fn review_text(items: &[ReviewItem], scope_label: &str, agents: impl Fn(Opti
             };
         }
         if !it.checked.is_empty() {
-            let done: Vec<String> = it.checked.iter().map(|c| format!("{}. {} (by {})", c.position, c.step, c.by)).collect();
+            let done: Vec<String> = it.checked.iter().map(CheckedStep::text).collect();
             let _ = writeln!(s, "  checked: {}", done.join("; "));
         }
         if !it.pieces.is_empty() {
@@ -1699,6 +1827,7 @@ pub struct ReviewBy {
     pub by: Option<String>,
     pub evidence: Option<String>,
     pub by_user: bool,
+    pub evidence_files: Vec<String>,
 }
 
 /// The check passed: on to done, with the criteria marked met and the evidence in the body.
@@ -1714,7 +1843,7 @@ pub fn review_fail(v: &Vault, id: &str, reason: &str, r: ReviewBy) -> Result<Mov
 /// The move a verdict makes. A pass with `check` naming steps passes only those.
 pub fn verdict_req(verdict: Verdict, r: ReviewBy, check: Option<Check>) -> MoveReq {
     let state = if verdict == Verdict::Pass { "done" } else { "queued" };
-    MoveReq { state: state.into(), by: r.by, evidence: r.evidence, by_user: r.by_user, verdict: Some(verdict), check, ..Default::default() }
+    MoveReq { state: state.into(), by: r.by, evidence: r.evidence, by_user: r.by_user, verdict: Some(verdict), check, evidence_files: r.evidence_files, ..Default::default() }
 }
 
 /// Steps by their acceptance position, as `review` numbers them.
@@ -1785,6 +1914,20 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
             bail!("agents review here (review_by = agent), a pass needs evidence: `breadcrumb review pass {} --by <name> --evidence \"what you ran and what you saw\"` (MCP move with verdict pass, by and evidence)", n.id);
         }
     }
+    let files = evidence_files(&req.evidence_files)?;
+    let open_gates = if req.by_user { vec![] } else { open_gate_steps(&n) };
+    if req.verdict == Some(Verdict::Pass)
+        && let Some((at, step)) = open_gates.first()
+    {
+        match &req.check {
+            Some(Check::Some(ix)) => {
+                if let Some((g, s)) = open_gates.iter().find(|(g, _)| ix.contains(g)).filter(|_| files.is_empty()) {
+                    bail!("step {g} of {} is a review_gate step ({s}) and needs an evidence file, {}", n.id, gate_how(&n.id, *g));
+                }
+            }
+            _ => bail!("gate step {at} of {} not ticked ({step}), {}, then pass the rest", n.id, gate_how(&n.id, *at)),
+        }
+    }
     if to == "rejected" && resolution.is_none() && (from != "rejected" || str_field(&n, "resolution").is_none()) {
         bail!("moving to rejected requires a resolution explaining why");
     }
@@ -1805,12 +1948,17 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
     let note = req.note.as_deref().map(|t| crate::session::strip_own_stamp(&crate::util::normalize_newlines(t))).filter(|t| !t.trim().is_empty());
     let same = from == to && note.is_none() && req.verdict.is_none() && unchanged("resolution", &resolution) && unchanged("shipped_in", &shipped_in) && unchanged(RELEASE_NOTE_KEY, &release_note);
     let ticked = match &req.check {
-        Some(c) => apply_check(&mut n, c, keep_user)?,
+        Some(c) => apply_check(&mut n, c, keep_user, !req.by_user && !(req.verdict == Some(Verdict::Pass) && !files.is_empty()))?,
         None => 0,
     };
     let mut kept_for_user = if keep_user && waiting_for_user.is_empty() && req.check == Some(Check::All) { open_user_steps(&n) } else { vec![] };
     let rereview = from == "review" && to == "review" && !req.steps.is_empty() && req.verdict.is_none();
     let (replaced, added) = if rereview { replace_open_steps(&mut n, &req.steps, keep_user) } else { (0, add_steps(&mut n, &req.steps)) };
+    let gated = if to == "review" && req.verdict.is_none() { gate_steps(v, &n) } else { vec![] };
+    let added = added + add_gate_steps(&mut n, &gated);
+    if added > 0 && !gated.is_empty() {
+        notes.push(format!("{} touches review_gate paths, gate steps a pass must name with an evidence file: {}", n.id, gated.join("; ")));
+    }
     if rereview && keep_user && kept_for_user.is_empty() {
         let named: Vec<String> = req.steps.iter().map(|s| criterion_text(&crate::util::one_line(s)).to_ascii_lowercase()).collect();
         kept_for_user = open_user_steps(&n).into_iter().filter(|(_, c)| !named.contains(&c.to_ascii_lowercase())).collect();
@@ -1833,14 +1981,16 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
             let at: Vec<String> = open_before.iter().map(|(i, _)| *i).filter(|i| !still.contains(i)).map(|i| i.to_string()).collect();
             let who = crate::session::attribute(req.by.as_deref());
             let date = crate::util::fmt_date(&now());
-            let said = evidence.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+            let shown: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+            let with_files = if shown.is_empty() { String::new() } else { format!(" (files: {})", shown.join(" ")) };
+            let said = evidence.as_deref().map(|e| format!(": {e}{with_files}")).unwrap_or(with_files);
             n.body = insert_before_history(&n.body, &format!("{date} {who}:\nreview passed steps {}{said}", at.join(", ")));
             n.body = append_history(&n.body, &event_line(&format!("steps {} passed, the others wait", at.join(", ")), &actor(req.by.as_deref())));
         }
         Some(Verdict::Pass) if !waiting_for_user.is_empty() => {
             let agent_steps: Vec<usize> = unmet_numbered(&n).into_iter().filter(|(_, c)| !is_user_step(c)).map(|(i, _)| i).collect();
             if !agent_steps.is_empty() {
-                apply_check(&mut n, &Check::Some(agent_steps), false)?;
+                apply_check(&mut n, &Check::Some(agent_steps), false, false)?;
             }
             let who = crate::session::attribute(req.by.as_deref());
             let date = crate::util::fmt_date(&now());
@@ -1849,7 +1999,7 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
         }
         Some(Verdict::Pass) => {
             if n.field("acceptance").is_some() {
-                apply_check(&mut n, &Check::All, false)?;
+                apply_check(&mut n, &Check::All, false, false)?;
             }
             if let Some(e) = &evidence {
                 let who = crate::session::attribute(req.by.as_deref());
@@ -1868,7 +2018,7 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
     }
     if req.verdict == Some(Verdict::Pass) {
         let by = if req.by_user && req.by.is_none() { DEFAULT_ACTOR.to_string() } else { session_name(req.by.as_deref()).unwrap_or_else(|| DEFAULT_ACTOR.to_string()) };
-        record_checks(&mut n, &open_before, &by);
+        record_checks(&mut n, &open_before, &by, evidence.as_deref(), &files);
     }
     if let Some(t) = &note {
         n.body = insert_before_history(&n.body, &format!("{}\n{t}", crate::session::append_head()));
@@ -2252,6 +2402,7 @@ pub fn in_digest(n: &Note) -> bool {
 
 /// Compact backlog lines for the context digest, empty when the scope has no items.
 const CONTEXT_QUEUED: usize = 5;
+const CONTEXT_REVIEW: usize = 3;
 
 fn listed_queued(n: &Note) -> bool {
     state(n) == "queued" && !crate::question::locked(n) && being_built(n).is_none()
@@ -2279,11 +2430,21 @@ pub fn context_section(scope_notes: &[Note], all: &[Note]) -> String {
     sort_items(&mut built);
     let mut s = format!("Backlog: {}\n", counts.join(", "));
     let mut wip: Vec<&Note> = items.iter().copied().filter(|n| state(n) == "in-progress").collect();
-    sort_items(&mut wip);
+    // Live work first, stale claims of a busy project would otherwise hide it behind higher priorities.
+    wip.sort_by(|a, b| last_activity(b).cmp(&last_activity(a)).then(a.id.cmp(&b.id)));
     if !wip.is_empty() {
         s.push_str("In progress:\n");
         for n in wip {
             let _ = writeln!(s, "{}", BoardItem::from_note(n, &idx).short());
+        }
+    }
+    let mut review: Vec<&Note> = items.iter().copied().filter(|n| state(n) == "review").collect();
+    if (1..=CONTEXT_REVIEW).contains(&review.len()) {
+        sort_items(&mut review);
+        s.push_str("In review:\n");
+        for n in review {
+            let by = str_field(n, BUILT_BY_KEY).map(|b| format!(", built by {b}")).unwrap_or_default();
+            let _ = writeln!(s, "{}{by}", BoardItem::from_note(n, &idx).short());
         }
     }
     if !built.is_empty() {

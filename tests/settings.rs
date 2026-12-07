@@ -123,7 +123,7 @@ fn unset_drops_an_override_or_resets_the_vault_value() {
 fn overrides_reach_review_rules_kinds_staleness_and_the_nudge() {
     let (_d, v, _) = setup();
     config::set_in(&v, "app", "review_by", "agent").unwrap();
-    let by = |who: &str| ReviewBy { by: Some(who.into()), evidence: None, by_user: false };
+    let by = |who: &str| ReviewBy { by: Some(who.into()), evidence: None, by_user: false, evidence_files: vec![] };
     for p in ["app", "web"] {
         let a = common::add(&v, "Thing", "feature", Some(p), &[]);
         backlog::move_item(&v, &a.id, MoveReq { state: "review".into(), steps: vec!["Run it".into()], by: Some("builder".into()), ..Default::default() }).unwrap();

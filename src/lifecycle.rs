@@ -19,6 +19,7 @@ pub const DECISION_STATUS: &str = "decision_status";
 pub const UNTIL: &str = "until:";
 pub const TRACK_KEY: &str = "track";
 pub const WRITTEN_AS_KEY: &str = "written_as";
+pub const WRITTEN_ON_KEY: &str = "written_on";
 pub const HELD_BY_KEY: &str = "held_by";
 pub const HELD_AS_KEY: &str = "held_as";
 pub const HELD_SINCE_KEY: &str = "held_since";
@@ -183,21 +184,44 @@ pub fn mentions(n: &Note, slug: &str) -> bool {
 
 const NEXT_CHARS: usize = 120;
 
-/// The first line under a handoff's `## Next` heading, or of a paragraph starting `Next:`, cut short.
+/// The first step of a handoff's `## Next` heading, or of a line starting `Next:` or `**Next, when ...:**`, cut short.
+/// Appended updates are read newest first, so the step is the current one.
 pub fn next_line(h: &Note) -> Option<String> {
-    let lines: Vec<&str> = h.body.lines().collect();
-    let found = lines.iter().enumerate().find_map(|(i, l)| {
-        let t = l.trim().trim_start_matches(['*', '_']);
-        if t.trim_start_matches('#').trim().eq_ignore_ascii_case("next") && t.starts_with('#') {
-            lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string)
-        } else {
-            let lower = t.to_ascii_lowercase();
-            lower.starts_with("next:").then(|| t[5..].trim_start_matches(['*', '_']).trim().to_string()).filter(|r| !r.is_empty())
-        }
-    })?;
+    let (first, updates) = crate::digest::handoff_updates(&h.body);
+    let found = updates.iter().rev().chain(std::iter::once(&first)).find_map(|b| next_in(b))?;
     let one = crate::util::one_line(found.trim_start_matches(['-', '*', ' ']));
     let cut: String = one.chars().take(NEXT_CHARS).collect();
     Some(if cut.chars().count() < one.chars().count() { format!("{}...", cut.trim_end()) } else { cut })
+}
+
+fn next_in(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let step_after = |i: usize| lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string);
+    lines.iter().enumerate().find_map(|(i, l)| {
+        let t = l.trim().trim_start_matches(['*', '_']);
+        if t.starts_with('#') {
+            let head = t.trim_start_matches('#').trim().trim_end_matches(':').to_ascii_lowercase();
+            return matches!(head.as_str(), "next" | "next steps" | "next step").then(|| step_after(i)).flatten();
+        }
+        let lower = t.to_ascii_lowercase();
+        if !(lower.starts_with("next:") || lower.starts_with("next,")) {
+            return None;
+        }
+        let rest = t[5..].trim().trim_start_matches(['*', '_']).trim_end_matches(['*', '_']).trim().to_string();
+        match (rest.is_empty(), rest.ends_with(':')) {
+            (true, _) => step_after(i),
+            (false, true) => Some(match step_after(i) {
+                Some(step) => format!("{rest} {step}"),
+                None => rest,
+            }),
+            _ => Some(rest),
+        }
+    })
+}
+
+/// The machine a handoff was written on when it is not this one, so its run ids and paths may be dead here.
+pub fn other_machine(n: &Note) -> Option<String> {
+    n.field(WRITTEN_ON_KEY).and_then(yaml_scalar_string).map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty() && *m != crate::util::machine_name())
 }
 
 pub fn track(n: &Note) -> Option<String> {
@@ -216,6 +240,7 @@ pub fn same_track(new: &Note, old: &Note) -> bool {
 
 /// Keeps the writer's session name as it was, names change across restarts and the digest should not credit the new one.
 pub fn stamp_writer_name(n: &mut Note) {
+    n.set_field(WRITTEN_ON_KEY, Value::String(crate::util::machine_name()));
     if let Some(name) = crate::session::agent_env().or_else(|| crate::session::current().and_then(|id| crate::session::find(&id)).and_then(|s| s.name)) {
         n.set_field(WRITTEN_AS_KEY, Value::String(name));
     }
