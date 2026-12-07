@@ -495,3 +495,17 @@ fn many_long_pins_leave_the_board_room_for_the_work_in_progress() {
     assert!(rows >= 4, "{d}");
     assert!(d.contains("Pinned rule"), "pins still show: {d}");
 }
+
+#[test]
+fn a_moved_handoff_keeps_its_history_out_of_the_digest_and_an_uncut_one_says_its_next_step_once() {
+    let (_d, v) = common::vault();
+    common::add(&v, "Placeholder", "task", Some("app"), &[]);
+    let h = ops::add(&v, AddReq { title: "Night state".into(), kind: Some("handoff".into()), project: Some("old".into()), body: Some("Started the port.\n\n## Next\n\nRun the migration.".into()), ..Default::default() }).unwrap();
+    ops::append(&v, &h.id, "Port done.\n\nNext: ship the loader.").unwrap();
+    ops::rehome(&v, &h.id, Some("app")).unwrap();
+    assert!(v.get(&h.id).unwrap().body.contains("## History"));
+    let ctx = ops::context(&v, Some("app"), 10).unwrap();
+    let lead = &ctx[ctx.find("Latest handoff").expect(&ctx)..];
+    assert!(!lead.contains("History") && !lead.contains("old -> app"), "{ctx}");
+    assert_eq!(ctx.matches("ship the loader").count(), 1, "{ctx}");
+}

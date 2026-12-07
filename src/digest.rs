@@ -222,6 +222,7 @@ fn is_stamp(l: &str) -> bool {
 
 /// A handoff's text apart: what it first said, then each appended update from its stamp on, oldest first.
 pub fn handoff_updates(body: &str) -> (String, Vec<String>) {
+    let body = crate::backlog::split_history(body).0;
     let mut blocks: Vec<String> = vec![String::new()];
     for l in body.lines() {
         if is_stamp(l) {
@@ -292,7 +293,8 @@ fn handoff_section(h: &Note, all: &[Note], commits: &str, stale_days: u64, max: 
     );
     let text = with_states(&handoff_text(h), h, all);
     let body = compact_text(&text, &h.id, max.saturating_sub(head.chars().count()));
-    match lifecycle::next_line(h).filter(|next| !body.contains(next.as_str())) {
+    let cut = body.trim_end().ends_with(&format!("(get {} for more)", h.id));
+    match lifecycle::next_line(h).filter(|next| cut && !holds(&body, next)) {
         Some(next) => {
             let _ = writeln!(head, "Next: {next}");
             let body = compact_text(&text, &h.id, max.saturating_sub(head.chars().count()));
@@ -300,6 +302,13 @@ fn handoff_section(h: &Note, all: &[Note], commits: &str, stale_days: u64, max: 
         }
         None => format!("{head}{body}"),
     }
+}
+
+/// Whether the shown text already says the next step, markup aside.
+fn holds(body: &str, next: &str) -> bool {
+    let plain = |t: &str| one_line(&t.replace(['*', '_', '`'], ""));
+    let next: String = plain(next.trim_end_matches("...")).chars().take(60).collect();
+    plain(body).contains(next.trim())
 }
 
 /// The live handoffs beside the latest that the digest names. Old ones leave unless pinned, or legacy notes would pile up.
