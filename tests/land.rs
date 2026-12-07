@@ -115,8 +115,9 @@ fn items_not_in_a_state_for_review_stay_and_are_named() {
     assert_eq!(breadcrumb::backlog::state(&e.v.get(&working).unwrap()), "review");
     assert_eq!(breadcrumb::backlog::state(&e.v.get(&closed).unwrap()), "done");
     assert_eq!(breadcrumb::backlog::state(&e.v.get(&idea).unwrap()), "idea");
-    assert!(out.contains("it is done") && out.contains("it is idea"), "{out}");
-    assert!(e.v.get(&closed).unwrap().refs().is_empty());
+    assert!(out.contains("is done already, recorded 1111111 as where it landed") && out.contains("it is idea"), "{out}");
+    let c = e.v.get(&closed).unwrap();
+    assert!(c.refs().iter().any(|r| r.starts_with("commit:1111111")) && c.field("shipped_in").is_some(), "a done item read green records where it landed");
 }
 
 #[test]

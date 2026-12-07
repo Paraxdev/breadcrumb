@@ -1500,7 +1500,12 @@ fn land_items(v: &Vault, e: &Entry, all: &[Entry], by: Option<String>, done: &mu
         if done.contains(id) {
             // Another entry of this read moved it already.
         } else if !goes_to_review(&n) {
-            if e.piece.is_none() {
+            if e.piece.is_none() && st == "done" && open.is_empty() {
+                text.push_str(&format!("\n  {} is done already, recorded {} as where it landed", n.handle(), e.short()));
+                if mark.is_none() {
+                    mark = Some(Mark { id: id.clone(), line: format!("landed in {}{run}, read green after it was done", e.short()), piece: None });
+                }
+            } else if e.piece.is_none() {
                 text.push_str(&format!("\n  left {} where it is, it is {st} and only queued, in-progress, review or claimed backlog items go to review", n.handle()));
             }
         } else if !open.is_empty() {

@@ -282,7 +282,7 @@ fn shown_others<'a>(others: &[&'a Note], days: u64) -> Vec<&'a Note> {
 }
 
 /// One line each, with the commits since it was written and why it does not lead.
-fn other_handoffs(shown: &[&Note], commits: &dyn Fn(&Note) -> String, mark: &dyn Fn(&Note) -> Option<String>) -> String {
+fn other_handoffs(shown: &[&Note], commits: &dyn Fn(&Note) -> String, mark: &dyn Fn(&Note) -> Option<String>, mine: &dyn Fn(&Note) -> bool) -> String {
     if shown.is_empty() {
         return String::new();
     }
@@ -290,8 +290,12 @@ fn other_handoffs(shown: &[&Note], commits: &dyn Fn(&Note) -> String, mark: &dyn
 ".to_string();
     for n in shown.iter().take(OTHER_HANDOFFS_MAX) {
         s.push_str(&lifecycle::handoff_line_with(n, &commits(n)));
-        if let Some(m) = mark(n) {
-            let _ = write!(s, " [{m}]");
+        let m = [mine(n).then(|| "yours".to_string()), mark(n)].into_iter().flatten().collect::<Vec<_>>();
+        if !m.is_empty() {
+            let _ = write!(s, " [{}]", m.join(", "));
+        }
+        if let Some(next) = lifecycle::next_line(n) {
+            let _ = write!(s, " Next: {next}");
         }
         s.push('\n');
     }
@@ -463,7 +467,8 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     let mut review = String::new();
     let pins = pins_section(&notes, project, days, budget / 2);
     // An unpinned global note without a scope is about no project in particular, a project digest only counts it.
-    let foreign = |n: &Note| project.is_some() && n.project.is_none() && !n.pinned && crate::recall::scope_of(n).is_empty();
+    let mentioned = |n: &Note| (crate::backlog::is_item(n) || n.kind == HANDOFF) && project.is_some_and(|p| lifecycle::mentions(n, p));
+    let foreign = |n: &Note| project.is_some() && n.project.is_none() && !n.pinned && crate::recall::scope_of(n).is_empty() && !mentioned(n);
     let (prefs, global_prefs): (Vec<&Note>, Vec<&Note>) = notes.iter().filter(|n| !n.pinned && is_pref(n)).partition(|n| !foreign(n));
     let prefs_text = if prefs.is_empty() && global_prefs.is_empty() { String::new() } else { format!("{}\n", prefs_line(&prefs, global_prefs.len())) };
     let mut machine_text = String::new();
@@ -526,9 +531,12 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     // A handoff a newer one covers, or whose items all landed, has nothing left to resume, so the newest other one leads,
     // unless this session wrote or holds one of them.
     let mut live = lifecycle::live_handoffs(&notes, project, &lapsed);
+    if project.is_some() {
+        live.extend(lifecycle::live_handoffs(&notes, None, &lapsed).into_iter().filter(|h| mentioned(h)));
+    }
     let marks = lifecycle::handoff_marks(&live, &all);
-    let me = crate::session::current();
-    let mine = |h: &Note| me.as_deref().is_some_and(|me| lifecycle::held_or_written_by(h, me));
+    let me: Vec<String> = [crate::session::agent_env(), crate::session::current()].into_iter().flatten().collect();
+    let mine = |h: &Note| me.iter().any(|me| lifecycle::held_or_written_by(h, me));
     if let Some(i) = live.iter().position(|h| !marks.contains_key(&h.id) && mine(h)).or_else(|| live.iter().position(|h| !marks.contains_key(&h.id))) {
         let lead = live.remove(i);
         live.insert(0, lead);
@@ -540,8 +548,15 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
     let counted: Vec<&Note> = lead.into_iter().chain(shown.iter().take(OTHER_HANDOFFS_MAX).copied()).collect();
     let cwd = opts.cwd.clone().or_else(|| std::env::current_dir().ok());
     let counts = if counted.is_empty() { HashMap::new() } else { commits_since(proj.as_ref().and_then(|p| checkout(p, cwd.as_deref())), &counted) };
-    let commits = |n: &Note| counts.get(&n.id).map(|&k| lifecycle::commits_since_text(k)).filter(|t| !t.is_empty()).map(|t| format!(", {t}")).unwrap_or_default();
-    let others = other_handoffs(&shown, &commits, &|n: &Note| marks.get(&n.id).cloned());
+    let commits = |n: &Note| {
+        let since = counts.get(&n.id).map(|&k| lifecycle::commits_since_text(k)).filter(|t| !t.is_empty()).map(|t| format!(", {t}")).unwrap_or_default();
+        let global = match project {
+            Some(p) if n.project.is_none() => format!(", global note that mentions {p}, `breadcrumb update {} --project {p}` (MCP update move_to) moves it here", n.id),
+            _ => String::new(),
+        };
+        format!("{since}{global}")
+    };
+    let others = other_handoffs(&shown, &commits, &|n: &Note| marks.get(&n.id).cloned(), &mine);
     let todos_head = if todo_rows.is_empty() { "" } else { "Todos:\n" };
     let rows_size = |rows: &[(bool, String)]| rows.iter().map(|(_, l)| chars(l)).sum::<usize>();
     let need_t = if listed("todos") { rows_size(&todo_rows) } else { 0 };
