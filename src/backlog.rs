@@ -244,6 +244,14 @@ fn claim_dead_here(n: &Note) -> bool {
     }
 }
 
+/// The machine a claim was taken on when that is not this one, so a reader elsewhere knows why it cannot be judged dead.
+pub fn claim_machine_elsewhere(n: &Note) -> Option<String> {
+    let (a, rec) = (assignee(n)?, str_field(n, CLAIM_MACHINE_KEY)?);
+    let mut words = rec.split_whitespace();
+    let (machine, who) = (words.next()?, words.next()?);
+    (who.eq_ignore_ascii_case(&a) && !machine.eq_ignore_ascii_case(&crate::util::machine_name())).then(|| machine.to_string())
+}
+
 /// What the board shows, a dead session's claim reads as stale at once.
 pub fn claim_stale(n: &Note) -> bool {
     claim_dead_here(n) || quiet_for_a_day(n)
@@ -273,6 +281,11 @@ fn clear_claim(n: &mut Note) {
     n.unset_field("assignee");
     n.unset_field(CLAIMED_KEY);
     n.unset_field(CLAIM_MACHINE_KEY);
+}
+
+/// Done with a `branch:` ref and no `shipped_in`: built and checked, but nothing says the branch merged.
+pub fn done_on_branch(n: &Note) -> bool {
+    state(n) == "done" && n.refs().iter().any(|r| r.starts_with("branch:")) && str_field(n, "shipped_in").is_none_or(|s| s.trim().is_empty())
 }
 
 fn is_build_ref(r: &str) -> bool {
@@ -356,7 +369,10 @@ pub fn claim(v: &Vault, id: &str, by: &str, force: bool) -> Result<Note> {
         bail!("{} is waiting on the user, question {}: {}. Work on something else, the user answers with `breadcrumb answer {}`", n.id, crate::question::qid(&n, q), q.text, crate::question::qid(&n, q));
     }
     if held_by_other(&n, Some(&by)).is_some() && !force {
-        bail!("{} is claimed by {}, last written {} ago, pass force to take it over", n.id, holder_name(&n).unwrap_or_default(), age(&n));
+        match claim_machine_elsewhere(&n) {
+            Some(m) => bail!("{} is claimed by {} on {m}, last written {} ago, a claim from another machine is only judged by its age, pass force to take it over if that machine is not coming back", n.id, holder_name(&n).unwrap_or_default(), age(&n)),
+            None => bail!("{} is claimed by {}, last written {} ago, pass force to take it over", n.id, holder_name(&n).unwrap_or_default(), age(&n)),
+        }
     }
     let mine = is_holder(&n, &by);
     let (what, by) = match assignee(&n) {
@@ -378,20 +394,114 @@ pub fn claim(v: &Vault, id: &str, by: &str, force: bool) -> Result<Note> {
     Ok(n)
 }
 
-/// Clears the claim. Releasing another session's fresh claim needs `force`. Ok(None) when nothing was claimed.
-pub fn release(v: &Vault, id: &str, by: &str, force: bool) -> Result<Option<Note>> {
+/// How a release leaves the item: an in-progress item goes back to the queue unless `keep_state`, with `note` appended.
+#[derive(Debug, Clone, Default)]
+pub struct ReleaseOpts {
+    pub force: bool,
+    pub keep_state: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Released {
+    pub note: Note,
+    pub requeued: bool,
+}
+
+impl Released {
+    pub fn text(&self) -> String {
+        let back = if self.requeued { ", back to queued" } else { "" };
+        format!("released {}{back}", item_summary(&self.note))
+    }
+}
+
+/// Clears the claim and, unless kept, puts an in-progress item back in the queue at its old rank (top when it has
+/// none), so `next` hands it out again at once. Releasing another session's fresh claim needs `force`. Ok(None) when
+/// nothing was claimed.
+pub fn release(v: &Vault, id: &str, by: &str, opts: &ReleaseOpts) -> Result<Option<Released>> {
     let by = actor(Some(by));
     let _g = v.lock()?;
     let mut n = get_item(v, id)?;
     let Some(holder) = assignee(&n) else { return Ok(None) };
-    if held_by_other(&n, Some(&by)).is_some() && !force {
+    if held_by_other(&n, Some(&by)).is_some() && !opts.force {
         bail!("{} is claimed by {}, not {}, pass force to release it anyway", n.id, holder_name(&n).unwrap_or_default(), crate::session::holder(&by));
     }
-    let what = if is_holder(&n, &by) { "released".to_string() } else { format!("released the claim of {holder}") };
-    clear_claim(&mut n);
-    n.body = append_history(&n.body, &event_line(&what, &by));
+    let requeued = release_in(v, &mut n, &holder, &by, opts);
     save(v, &mut n, "release")?;
-    Ok(Some(n))
+    Ok(Some(Released { note: n, requeued }))
+}
+
+fn release_in(v: &Vault, n: &mut Note, holder: &str, by: &str, opts: &ReleaseOpts) -> bool {
+    let what = if is_holder(n, by) { "released".to_string() } else { format!("released the claim of {holder}") };
+    clear_claim(n);
+    n.body = append_history(&n.body, &event_line(&what, by));
+    if let Some(t) = opts.note.as_deref().map(|t| crate::session::strip_own_stamp(&crate::util::normalize_newlines(t))).filter(|t| !t.trim().is_empty()) {
+        n.body = insert_before_history(&n.body, &format!("{}\n{t}", crate::session::append_head()));
+    }
+    if opts.keep_state || state(n) != "in-progress" {
+        return false;
+    }
+    if rank(n).is_none() {
+        let all = v.load_notes();
+        let top = queued_ranks(&all, &n.project, &n.id).first().map(|(r, _)| r - 1.0).unwrap_or(1.0);
+        n.set_field("rank", Value::Number(top.into()));
+    }
+    n.set_field("state", Value::String("queued".into()));
+    record_state_change(n, "in-progress", "queued", Some(by));
+    end_build_refs(n, "in-progress", &[], Some(by));
+    true
+}
+
+/// Releases every open item `who` holds, in one vault commit, for an orchestrator whose agent died.
+pub fn release_held_by(v: &Vault, who: &str, by: &str, opts: &ReleaseOpts) -> Result<Vec<Released>> {
+    let by = actor(Some(by));
+    let _g = v.lock()?;
+    let mut out = vec![];
+    for mut n in v.load_notes().into_iter().filter(|n| is_item(n) && !is_closed(&state(n)) && !n.is_archived()) {
+        let Some(holder) = assignee(&n).filter(|a| crate::session::same_holder(a, who) || a.eq_ignore_ascii_case(who.trim())) else { continue };
+        let requeued = release_in(v, &mut n, &holder, &by, opts);
+        crate::session::stamp_write(&mut n);
+        n.updated = now();
+        out.push(Released { note: n, requeued });
+    }
+    let mut paths = vec![];
+    for r in &mut out {
+        paths.push(v.write_note(&mut r.note)?);
+    }
+    if !paths.is_empty() {
+        v.commit(&paths, &format!("breadcrumb: release {} items held by {}", paths.len(), who.trim()))?;
+    }
+    Ok(out)
+}
+
+/// `next --claim` in a detected project hands out that project's items only, a global one needs --global or --all.
+pub fn claim_scope(scope: &Scope, claim: bool) -> Scope {
+    match scope {
+        Scope::Project { slug, with_global: true } if claim => Scope::Project { slug: slug.clone(), with_global: false },
+        other => other.clone(),
+    }
+}
+
+/// `(global, not app)` for a global item `next` offers inside a project.
+pub fn outside_mark(scope: &Scope, n: &Note) -> String {
+    match (scope.project(), &n.project) {
+        (Some(p), None) => format!(" (global, not {p})"),
+        _ => String::new(),
+    }
+}
+
+/// What `next` says when it finds nothing, naming a global item a project-only claim left out.
+pub fn nothing_next_text(v: &Vault, scope: &Scope, asked: &Scope, assignee_filter: Option<&str>, me: Option<&str>) -> Result<String> {
+    if matches!(scope, Scope::Project { .. })
+        && let Some(g) = next_as(v, &Scope::Global, assignee_filter, None, me)?
+    {
+        return Ok(format!(
+            "no unblocked queued items in {}, a global one waits: {}, `breadcrumb next --claim --global` takes global ones (MCP next with project global)",
+            scope.label(),
+            item_summary(&g)
+        ));
+    }
+    Ok(format!("no unblocked queued items in {}", asked.label()))
 }
 
 pub fn key(n: &Note) -> String {
@@ -585,6 +695,12 @@ pub struct BoardItem {
     pub assignee: Option<String>,
     /// The assignee under its current session name.
     pub holder: Option<String>,
+    /// The machine the claim was taken on, when not this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The last paragraph appended to an item in progress or review, who wrote it and its start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
     /// Since the last write or claim, like 45m, 3h, 2d.
     pub age: String,
     /// The branch or run ref of a queued item being built.
@@ -619,6 +735,8 @@ impl BoardItem {
             rank: rank(n),
             assignee: assignee(n),
             holder: holder_name(n),
+            machine: claim_machine_elsewhere(n),
+            last_progress: matches!(state(n).as_str(), "in-progress" | "review").then(|| last_progress(n)).flatten(),
             age: crate::util::short_age(&last_activity(n)),
             building: being_built(n),
             claimed: str_field(n, CLAIMED_KEY),
@@ -639,9 +757,12 @@ impl BoardItem {
         let name = self.slug.as_ref().map(|x| format!("{x} ")).unwrap_or_default();
         let mut s = format!("{name}{} {} {} {}", self.id, self.kind, self.priority, crate::format::fit_title(&self.title, self.slug.as_deref()));
         if let Some(a) = &self.holder {
-            let _ = write!(s, " @{a}{}", if self.claim_stale { " (stale)" } else { "" });
+            let _ = write!(s, " @{a}{}{}", self.on_machine(), if self.claim_stale { " (stale)" } else { "" });
         }
         s.push_str(&self.work_mark());
+        if let Some(p) = &self.last_progress {
+            let _ = write!(s, ", last {p}");
+        }
         if self.blocked {
             let _ = write!(s, " [blocked by {}]", self.blocked_by.join(", "));
         }
@@ -656,9 +777,12 @@ impl BoardItem {
         let name = self.slug.as_ref().map(|x| format!("{x}  ")).unwrap_or_default();
         let mut s = format!("{name}{}  {:<7} {}  {}", self.id, self.kind, self.priority, self.title);
         if let Some(a) = &self.holder {
-            let _ = write!(s, "  @{a}{}", if self.claim_stale { " (stale claim)" } else { "" });
+            let _ = write!(s, "  @{a}{}{}", self.on_machine(), if self.claim_stale { " (stale claim)" } else { "" });
         }
         s.push_str(&self.work_mark());
+        if let Some(p) = &self.last_progress {
+            let _ = write!(s, "\n      last {p}");
+        }
         if self.blocked {
             let _ = write!(s, "  [blocked by {}]", self.blocked_by.join(", "));
         }
@@ -667,6 +791,10 @@ impl BoardItem {
         }
         s.push_str(self.question_mark());
         s
+    }
+
+    fn on_machine(&self) -> String {
+        self.machine.as_ref().map(|m| format!(" on {m}")).unwrap_or_default()
     }
 
     /// The age for work under way, in progress without an owner says so.
@@ -937,7 +1065,7 @@ pub fn next_notice(v: &Vault, scope: &Scope, assignee_filter: Option<&str>, clai
     let mut cands: Vec<&Note> = all
         .iter()
         .filter(|n| ids.contains(n.id.as_str()) && !crate::question::locked(n))
-        .filter(|n| crate::question::answered_unseen(n) && state(n) != "rejected" || (state(n) == "queued" || abandoned(n)) && !idx.is_blocked(n))
+        .filter(|n| (crate::question::answered_unseen(n) && state(n) != "rejected" || state(n) == "queued" || abandoned(n)) && !idx.is_blocked(n))
         .filter(|n| match (assignee_filter, assignee(n)) {
             (Some(want), Some(_)) => is_holder(n, want),
             _ => true,
@@ -1155,9 +1283,24 @@ pub fn user_hold(v: &Vault, n: &Note, by_user: bool) -> Option<String> {
     (!open.is_empty()).then(|| format!("has steps only the user ticks ({}), so a session cannot close it (review_by = agent), `breadcrumb move {} review --by <name>` sends it to review, where the user passes them", open.join("; "), n.id))
 }
 
-/// The refusal for a session's move to done or shipped, from `review_hold` or `user_hold`.
+/// Where agents review, a session closes an item only through review, a builder cannot skip the gate it built for.
+pub fn skip_hold(v: &Vault, n: &Note, by_user: bool) -> Option<String> {
+    let from = state(n);
+    if by_user || matches!(from.as_str(), "review" | "done" | "shipped") || !crate::config::agent_review(v, n.project.as_deref()) {
+        return None;
+    }
+    Some(format!(
+        "{id} is {from} and agents review here (review_by = agent), so it closes through review: `breadcrumb move {id} review --step \"what to try\"` (MCP move state review with steps), then a session or subagent that did not build it passes it. The user closes it directly in a terminal of their own, rejected needs no review",
+        id = n.id
+    ))
+}
+
+/// The refusal for a session's move to done or shipped, from `review_hold`, `user_hold` or `skip_hold`.
 pub fn close_hold(v: &Vault, n: &Note, by_user: bool) -> Option<String> {
-    review_hold(v, n, by_user).map(|why| format!("{} is in review and {why}", n.id)).or_else(|| user_hold(v, n, by_user).map(|why| format!("{} {why}", n.id)))
+    review_hold(v, n, by_user)
+        .map(|why| format!("{} is in review and {why}", n.id))
+        .or_else(|| user_hold(v, n, by_user).map(|why| format!("{} {why}", n.id)))
+        .or_else(|| skip_hold(v, n, by_user))
 }
 
 /// Why a session's edit of the acceptance list does not hold where agents review: it ticks a `user:` step, or drops
@@ -1422,6 +1565,12 @@ pub struct ReviewItem {
     pub checked: Vec<CheckedStep>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pieces: Vec<String>,
+    /// Who moved it to review.
+    pub built_by: Option<String>,
+    /// Where the change is: branch, commit, worktree and run refs.
+    pub refs: Vec<String>,
+    /// This session built it, so another one checks it.
+    pub yours: bool,
 }
 
 /// Items waiting for the user's check, priority first, then oldest.
@@ -1430,6 +1579,7 @@ pub fn review_items(v: &Vault, scope: &Scope) -> Result<Vec<ReviewItem>> {
     let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut items: Vec<&Note> = all.iter().filter(|n| ids.contains(n.id.as_str()) && state(n) == "review").collect();
     items.sort_by(|a, b| prio_num(a).cmp(&prio_num(b)).then(a.created.cmp(&b.created)).then(a.id.cmp(&b.id)));
+    let me = session_name(None);
     Ok(items
         .iter()
         .map(|n| ReviewItem {
@@ -1445,6 +1595,9 @@ pub fn review_items(v: &Vault, scope: &Scope) -> Result<Vec<ReviewItem>> {
             step_positions: unmet_numbered(n).into_iter().map(|(i, _)| i).collect(),
             checked: checked_steps(n),
             pieces: pieces(n),
+            built_by: str_field(n, BUILT_BY_KEY),
+            refs: n.refs(),
+            yours: me.as_deref().is_some_and(|me| str_field(n, BUILT_BY_KEY).or_else(|| assignee(n)).is_some_and(|b| crate::session::same_holder(&b, me))),
         })
         .collect())
 }
@@ -1462,6 +1615,9 @@ pub fn land_mark(v: &Vault, id: &str, commit: &str, line: &str, piece: Option<&s
     let _g = v.lock()?;
     let mut n = get_item(v, id)?;
     crate::ops::edit_refs(&mut n, &[format!("commit:{commit}")])?;
+    if piece.is_none() && state(&n) == "done" && str_field(&n, "shipped_in").is_none() {
+        n.set_field("shipped_in", Value::String(commit.to_string()));
+    }
     if let Some(p) = piece {
         let mut rows = match n.field(PIECES_KEY) {
             Some(Value::Sequence(rows)) => rows.clone(),
@@ -1505,7 +1661,18 @@ pub fn review_text(items: &[ReviewItem], scope_label: &str, agents: impl Fn(Opti
     }
     for (it, agent) in items.iter().zip(&by_agent) {
         let name = it.slug.as_ref().map(|x| format!("{x} ")).unwrap_or_default();
-        let _ = writeln!(s, "\n{} {name}{} {}", it.priority, it.id, it.title);
+        let yours = if it.yours && *agent { " (yours, another session checks it)" } else { "" };
+        let _ = writeln!(s, "\n{} {name}{} {}{yours}", it.priority, it.id, it.title);
+        let mut whence = vec![];
+        if let Some(b) = &it.built_by {
+            whence.push(format!("built by {b}"));
+        }
+        if !it.refs.is_empty() {
+            whence.push(it.refs.join(" "));
+        }
+        if !whence.is_empty() {
+            let _ = writeln!(s, "  {}", whence.join(", "));
+        }
         if it.steps.is_empty() {
             let _ = writeln!(s, "  no steps recorded, `breadcrumb get {}` or ask the agent that built it", it.id);
         }
@@ -2101,11 +2268,12 @@ pub fn context_section(scope_notes: &[Note], all: &[Note]) -> String {
         return String::new();
     }
     let idx = Index::new(all);
+    let on_branch = items.iter().filter(|n| done_on_branch(n)).count();
     let counts: Vec<String> = STATES
         .iter()
         .map(|st| (st, items.iter().filter(|n| state(n) == *st).count()))
         .filter(|(_, c)| *c > 0)
-        .map(|(st, c)| format!("{st} {c}"))
+        .map(|(st, c)| if *st == "done" && on_branch > 0 { format!("{st} {c} ({on_branch} on a branch, not merged)") } else { format!("{st} {c}") })
         .collect();
     let mut built: Vec<&Note> = items.iter().copied().filter(|n| being_built(n).is_some() && !crate::question::locked(n)).collect();
     sort_items(&mut built);
@@ -2134,6 +2302,28 @@ pub fn context_section(scope_notes: &[Note], all: &[Note]) -> String {
     }
     s.push_str(&crate::question::digest_lines(&items));
     s
+}
+
+const PROGRESS_CHARS: usize = 110;
+
+/// `by agent-L: payments_new load died at row 2.1M ...`, the newest paragraph appended to the item, cut short.
+pub fn last_progress(n: &Note) -> Option<String> {
+    let (body, _) = split_history(&n.body);
+    let (_, updates) = crate::digest::handoff_updates(&body);
+    let last = updates.last()?;
+    let mut lines = last.lines();
+    let stamp = lines.next()?.trim().trim_end_matches(':');
+    let who = stamp.get(10..).map(str::trim).filter(|w| !w.is_empty());
+    let text = crate::util::one_line(&lines.collect::<Vec<_>>().join(" "));
+    if text.trim().is_empty() {
+        return None;
+    }
+    let cut: String = text.chars().take(PROGRESS_CHARS).collect();
+    let cut = if cut.chars().count() < text.chars().count() { format!("{}...", cut.trim_end()) } else { cut };
+    Some(match who {
+        Some(w) => format!("by {}: {cut}", w.split_whitespace().next().unwrap_or(w)),
+        None => format!("note: {cut}"),
+    })
 }
 
 pub fn item_summary(n: &Note) -> String {

@@ -195,10 +195,10 @@ pub fn signature(id: &str) -> String {
 
 /// Who a body line is attributed to: the free text `by` when given, always with the session id when there is one.
 pub fn attribute(by: Option<&str>) -> String {
-    let by = by.map(str::trim).filter(|b| !b.is_empty());
+    let env = agent_env();
+    let by = by.map(str::trim).filter(|b| !b.is_empty()).or(env.as_deref());
     let Some(id) = current() else {
-        let env = std::env::var(crate::backlog::SESSION_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        return by.map(str::to_string).or(env).unwrap_or_else(|| crate::backlog::DEFAULT_ACTOR.to_string());
+        return by.map(str::to_string).unwrap_or_else(|| crate::backlog::DEFAULT_ACTOR.to_string());
     };
     let (sig, full, id) = (signature(&id), id.clone(), short(&id));
     match by {
@@ -210,9 +210,23 @@ pub fn attribute(by: Option<&str>) -> String {
 }
 
 /// The line above an appended paragraph, like `2026-10-31 neocad-4b a03e0d0a:`.
+/// BREADCRUMB_SESSION, the name a workflow gives each of its agents, which share one Claude Code session.
+pub fn agent_env() -> Option<String> {
+    std::env::var(crate::backlog::SESSION_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Who writes, as stamps and history lines name it: BREADCRUMB_SESSION with the session id, else the session.
+pub fn writer_signature() -> Option<String> {
+    match (agent_env(), current()) {
+        (Some(e), Some(_)) => Some(attribute(Some(&e))),
+        (Some(e), None) => Some(e),
+        (None, id) => id.map(|id| signature(&id)),
+    }
+}
+
 pub fn append_head() -> String {
     let date = crate::util::fmt_date(&crate::util::now());
-    let who = current().map(|id| signature(&id)).or_else(|| std::env::var(crate::backlog::SESSION_ENV).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let who = writer_signature();
     match who {
         Some(w) => format!("{date} {w}:"),
         None => format!("{date}:"),
