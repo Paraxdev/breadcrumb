@@ -553,3 +553,12 @@ fn named_agents_in_one_session_each_lead_with_their_own_handoff_and_stamp_their_
     let rec = n.field(backlog::CLAIM_MACHINE_KEY).and_then(breadcrumb::note::yaml_scalar_string).unwrap_or_default();
     assert!(rec.starts_with(&format!("{} lane-a ", breadcrumb::util::machine_name())), "the claim takes the pid of the session it runs in: {rec}");
 }
+
+#[test]
+fn the_lead_handoff_head_names_paths_missing_on_this_machine() {
+    let e = setup(&[]);
+    crumb(&e, A, &["add", "-k", "handoff", "-t", "Render state", "-p", "app", "--body", "Resume with node Q:/nowhere-xyz/run.js, renders land in Q:/nowhere-xyz/out."]);
+    let d = digest(&e);
+    let head = d.lines().find(|l| l.starts_with("Latest handoff")).unwrap();
+    assert!(head.contains("paths missing on this machine: Q:/nowhere-xyz/run.js, Q:/nowhere-xyz/out)"), "{head}");
+}

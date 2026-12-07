@@ -297,6 +297,8 @@ fn handoff_section(h: &Note, all: &[Note], commits: &str, stale_days: u64, max: 
         commits.to_string()
     };
     let elsewhere = lifecycle::other_machine(h).map(|m| format!(", written on {m}, run ids and paths in it may be dead here")).unwrap_or_default();
+    let missing = crate::util::missing_abs_paths(&crate::backlog::split_history(&h.body).0);
+    let elsewhere = if missing.is_empty() { elsewhere } else { format!("{elsewhere}, paths missing on this machine: {}", crate::util::paths_brief(&missing)) };
     let mut head = format!(
         "Latest handoff {} ({}{}{}{prev}{fresh}{elsewhere}): {}{}
 ",

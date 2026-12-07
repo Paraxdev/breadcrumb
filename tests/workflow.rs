@@ -439,3 +439,17 @@ fn syncs_of_two_checkouts_at_once_both_keep_their_last_sync() {
     let keys = serde_json::from_str::<serde_json::Value>(&state).unwrap().as_object().unwrap().len();
     assert_eq!(keys, 2, "{state}");
 }
+
+#[test]
+fn install_warns_about_absolute_paths_missing_on_this_machine() {
+    let (d, v, proj, _) = setup();
+    let here = d.path().to_string_lossy().replace('\\', "\\\\");
+    let script = proj.join("port.js");
+    fs::write(&script, format!("const out = 'Q:\\\\nowhere-xyz\\\\renders';\nconst repo = \"/home/nobody-xyz/app\";\nconst ok = '{here}';\nconst tpl = 'C:/Users/<you>/dev';\nexport default 1\n")).unwrap();
+    workflow::save(&v, &[script], None, false, &proj).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &d.path().join("clone"), false).unwrap();
+    assert_eq!(r.missing_paths.len(), 1, "{:?}", r.missing_paths);
+    assert_eq!(r.missing_paths[0].1, vec![r"Q:\nowhere-xyz\renders".to_string(), "/home/nobody-xyz/app".to_string()]);
+    let text = workflow::install_text(&r);
+    assert!(text.contains(r"warning: port names paths missing on this machine (Q:\nowhere-xyz\renders, /home/nobody-xyz/app)"), "{text}");
+}

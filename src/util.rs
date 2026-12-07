@@ -225,6 +225,59 @@ pub fn read_body_arg(body: Option<String>, body_file: Option<PathBuf>) -> Result
 }
 
 /// Windows gives every console child of a windowless process (MCP server, background sync) its own visible console, so all spawns go through here.
+const UNIX_ROOTS: [&str; 8] = ["home", "Users", "mnt", "opt", "srv", "tmp", "var", "root"];
+
+/// The absolute paths a text names that do not exist on this machine, nor their parent folder, so a script or handoff
+/// written on another PC shows what it will miss. Placeholders (`<dir>`, `${x}`, globs) are skipped.
+pub fn missing_abs_paths(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let b = text.as_bytes();
+    let boundary = |i: usize| i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'`' | b'(' | b'[' | b'=' | b',' | b':');
+    let mut i = 0;
+    while i < b.len() {
+        let drive = b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'\\' | b'/')) && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b':');
+        let unix = b[i] == b'/' && boundary(i) && {
+            let rest = &text[i + 1..];
+            UNIX_ROOTS.iter().any(|r| rest.starts_with(&format!("{r}/"))) || (rest.len() > 2 && rest.as_bytes()[0].is_ascii_lowercase() && rest.as_bytes()[1] == b'/')
+        };
+        if !drive && !unix {
+            i += 1;
+            continue;
+        }
+        let end = text[i..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '|' | '>')).map_or(text.len(), |e| i + e);
+        let raw = text[i..end].replace("\\\\", "\\");
+        i = end;
+        let raw = raw.trim_end_matches(['.', ':', '\\', '/']);
+        if raw.contains(['<', '{', '$', '*', '?', '%']) || raw.len() < 4 {
+            continue;
+        }
+        let p = native_path(raw);
+        let gone = |p: &Path| !p.exists();
+        if gone(&p) && p.parent().is_none_or(gone) && !out.iter().any(|o| o == raw) {
+            out.push(raw.to_string());
+        }
+    }
+    out
+}
+
+/// A Git Bash `/c/...` path as `C:/...` on Windows, any other path as it is.
+fn native_path(p: &str) -> PathBuf {
+    let b = p.as_bytes();
+    if cfg!(windows) && b.len() > 2 && b[0] == b'/' && b[1].is_ascii_lowercase() && b[2] == b'/' {
+        return PathBuf::from(format!("{}:{}", (b[1] as char).to_ascii_uppercase(), &p[2..]));
+    }
+    PathBuf::from(p)
+}
+
+/// `missing_abs_paths` as a short list for a warning: the first two and a count of the rest.
+pub fn paths_brief(paths: &[String]) -> String {
+    let mut s = paths.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+    if paths.len() > 2 {
+        s.push_str(&format!(" and {} more", paths.len() - 2));
+    }
+    s
+}
+
 pub fn hidden(c: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
     {
