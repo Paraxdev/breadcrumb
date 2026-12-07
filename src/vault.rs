@@ -129,6 +129,9 @@ pub struct Config {
     /// Branch worktrees start from and merge into, unset is the main checkout's branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_base: Option<String>,
+    /// Steps a move to review adds to an item whose paths match, `glob=step` rules separated by `;`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_gate: Option<String>,
     /// Keys this binary does not know, kept so a newer binary's settings survive a write by this one.
     #[serde(flatten)]
     pub extra: toml::Table,
@@ -136,7 +139,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { version: 1, auto_commit: true, default_kind: default_kind(), lock_timeout_secs: 10, remote: None, stale_days: default_stale_days(), pin_review_days: default_pin_review_days(), review_by: default_review_by(), judge_nudge: default_judge_nudge(), judge_project: default_judge_project(), recall_notes: default_recall_notes(), file_notes: default_file_notes(), digest_sections: default_digest_sections(), digest_budget: default_digest_budget(), digest_recent: None, handoff_digest_days: default_handoff_digest_days(), adapt_threshold: default_adapt_threshold(), worktree_root: None, build_root: None, worktree_pool: default_worktree_pool(), worktree_base: None, extra: toml::Table::new() }
+        Config { version: 1, auto_commit: true, default_kind: default_kind(), lock_timeout_secs: 10, remote: None, stale_days: default_stale_days(), pin_review_days: default_pin_review_days(), review_by: default_review_by(), judge_nudge: default_judge_nudge(), judge_project: default_judge_project(), recall_notes: default_recall_notes(), file_notes: default_file_notes(), digest_sections: default_digest_sections(), digest_budget: default_digest_budget(), digest_recent: None, handoff_digest_days: default_handoff_digest_days(), adapt_threshold: default_adapt_threshold(), worktree_root: None, build_root: None, worktree_pool: default_worktree_pool(), worktree_base: None, review_gate: None, extra: toml::Table::new() }
     }
 }
 

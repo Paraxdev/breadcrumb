@@ -902,6 +902,22 @@ pub enum ShareCmd {
         #[arg(long, value_name = "DIR")]
         repo: Option<PathBuf>,
     },
+    /// Merge the conflicted notes of a stuck git merge or rebase by field and stage them
+    Resolve {
+        /// Repo root (default: the git checkout of the current directory)
+        #[arg(long, value_name = "DIR")]
+        repo: Option<PathBuf>,
+    },
+    /// The git merge driver push sets up for .breadcrumb/notes, git calls it with the base, ours and theirs files
+    #[command(hide = true)]
+    Merge {
+        /// The common ancestor, git's %O
+        base: PathBuf,
+        /// This side, overwritten with the merge, git's %A
+        ours: PathBuf,
+        /// The other side, git's %B
+        theirs: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -941,6 +957,9 @@ pub enum ReviewCmd {
         /// Only these steps, by the numbers `review` shows like 1,2, for a check split between reviewers: the item stays in review until every agent step is ticked
         #[arg(long, alias = "step", alias = "check", value_name = "WHICH")]
         steps: Option<String>,
+        /// A file that shows the check, like a screenshot, recorded with its sha256 on the steps ticked, repeatable, a review_gate step needs one
+        #[arg(long = "evidence-file", value_name = "PATH")]
+        evidence_files: Vec<PathBuf>,
         #[command(flatten)]
         _p: IgnoredProject,
     },
@@ -1214,6 +1233,9 @@ pub enum WorkflowCmd {
         /// Project slug (default: detected from the current directory)
         #[arg(long, short = 'p')]
         project: Option<String>,
+        /// The global workflows (saved with --global) instead of the project's, into the checkout of the cwd or --to
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
         /// Project directory (default: the project containing the cwd, else its first recorded path)
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
@@ -1226,6 +1248,9 @@ pub enum WorkflowCmd {
         /// Project slug (default: detected from the current directory)
         #[arg(long, short = 'p')]
         project: Option<String>,
+        /// The global workflows (saved with --global) instead of the project's, into the checkout of the cwd or --to
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
         /// Project directory (default: the project containing the cwd, else its first recorded path)
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
@@ -1235,6 +1260,9 @@ pub enum WorkflowCmd {
         /// Project slug (default: detected from the current directory)
         #[arg(long, short = 'p')]
         project: Option<String>,
+        /// The global workflows (saved with --global) instead of the project's, into the checkout of the cwd or --to
+        #[arg(long, conflicts_with = "project")]
+        global: bool,
         /// Project directory (default: the project containing the cwd, else its first recorded path)
         #[arg(long, value_name = "DIR")]
         to: Option<PathBuf>,
@@ -2503,11 +2531,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                     out.emit(backlog::review_text(&items, &sc.label(), |p| crate::config::agent_review(&v, sc.project().or(p))), json!({"scope": sc.label(), "review_by": review_by, "items": rows}));
                     return Ok(0);
                 }
-                Some(ReviewCmd::Pass { ids, by, evidence, steps, .. }) => {
+                Some(ReviewCmd::Pass { ids, by, evidence, steps, evidence_files, .. }) => {
                     let check = steps.as_deref().map(backlog::Check::parse).transpose()?;
-                    (ids, backlog::verdict_req(backlog::Verdict::Pass, backlog::ReviewBy { by_user: backlog::typed_by_user(by.as_deref()), by, evidence }, check))
+                    let evidence_files = evidence_files.iter().map(|p| path_str(&cwd.join(p))).collect();
+                    (ids, backlog::verdict_req(backlog::Verdict::Pass, backlog::ReviewBy { by_user: backlog::typed_by_user(by.as_deref()), by, evidence, evidence_files }, check))
                 }
-                Some(ReviewCmd::Fail { ids, reason, by, evidence, .. }) => (ids, backlog::verdict_req(backlog::Verdict::Fail(reason), backlog::ReviewBy { by_user: backlog::typed_by_user(by.as_deref()), by, evidence }, None)),
+                Some(ReviewCmd::Fail { ids, reason, by, evidence, .. }) => {
+                    (ids, backlog::verdict_req(backlog::Verdict::Fail(reason), backlog::ReviewBy { by_user: backlog::typed_by_user(by.as_deref()), by, evidence, evidence_files: vec![] }, None))
+                }
             };
             let review_json = |r: &backlog::MoveResult| json!({"from": r.from, "to": r.to, "waiting_for_user": waiting_json(r), "warnings": r.warnings, "note": r.note.to_json()});
             if let [id] = ids.as_slice() {
@@ -2563,6 +2594,10 @@ pub fn run(cli: Cli) -> Result<i32> {
             };
             out.emit(format!("{head}{}", hooks_text(&r)), serde_json::to_value(&r)?);
         }
+        Cmd::Share(ShareCmd::Merge { base, ours, theirs }) => {
+            // git runs this mid merge, maybe for a collaborator without a vault, so it opens none and prints nothing.
+            crate::share::merge_files(&base, &ours, &theirs)?;
+        }
         Cmd::Share(sc) => {
             let v = open()?;
             let push_line = "commit the .breadcrumb changes with your change, collaborators get them on pull";
@@ -2595,6 +2630,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let r = crate::share::commit_at(&v, repo.as_deref(), &cwd)?;
                     out.emit(r.text(), serde_json::to_value(&r)?);
                 }
+                ShareCmd::Resolve { repo } => {
+                    let r = crate::share::resolve_at(repo.as_deref(), &cwd)?;
+                    out.emit(r.text(), serde_json::to_value(&r)?);
+                }
+                ShareCmd::Merge { .. } => unreachable!("handled before the vault opens"),
             }
         }
         Cmd::Upgrade { from, release, git, no_pull } => {
@@ -3009,25 +3049,22 @@ fn workflow_cmd(out: &Out, v: &Vault, wc: WorkflowCmd, cwd: &Path) -> Result<i32
             let saved = workflow::save(v, &files, project.as_deref(), global, cwd)?;
             out.emit(workflow::save_text(&saved), json!(saved));
         }
-        WorkflowCmd::Install { project, to, force } => {
-            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
-            let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
-            let r = workflow::install(v, &slug, &dir, force)?;
+        WorkflowCmd::Install { project, global, to, force } => {
+            let (slug, dir) = workflow::resolve_target(v, project.as_deref(), global, to.as_deref(), cwd)?;
+            let r = workflow::install(v, slug.as_deref(), &dir, force)?;
             out.emit(workflow::install_text(&r), json!({"project": slug, "report": r}));
             if !r.differ.is_empty() {
                 return Ok(1);
             }
         }
-        WorkflowCmd::Status { project, to } => {
-            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
-            let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
-            let st = workflow::status(v, &slug, &dir)?;
-            out.emit(workflow::status_text(&dir, &st), json!({"project": slug, "dir": path_str(&dir), "workflows": st}));
+        WorkflowCmd::Status { project, global, to } => {
+            let (slug, dir) = workflow::resolve_target(v, project.as_deref(), global, to.as_deref(), cwd)?;
+            let st = workflow::status(v, slug.as_deref(), &dir)?;
+            out.emit(workflow::status_text(v, slug.as_deref(), &dir, &st), json!({"project": slug, "dir": path_str(&dir), "workflows": st}));
         }
-        WorkflowCmd::Sync { project, to, force, commit } => {
-            let slug = workflow::resolve_project(v, project.as_deref(), cwd)?;
-            let dir = workflow::target_dir(v, &slug, to.as_deref(), cwd)?;
-            let r = workflow::sync(v, &slug, &dir, force, commit, cwd)?;
+        WorkflowCmd::Sync { project, global, to, force, commit } => {
+            let (slug, dir) = workflow::resolve_target(v, project.as_deref(), global, to.as_deref(), cwd)?;
+            let r = workflow::sync(v, slug.as_deref(), &dir, force, commit, cwd)?;
             out.emit(workflow::sync_text(&r), json!({"project": slug, "report": r}));
             if !r.conflicts().is_empty() {
                 return Ok(1);

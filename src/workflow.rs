@@ -374,6 +374,45 @@ pub fn target_dir(v: &Vault, slug: &str, to: Option<&Path>, cwd: &Path) -> Resul
         .with_context(|| format!("project {slug} has no recorded path on this PC, pass --to <dir> or run `breadcrumb project link {slug}` in its directory"))
 }
 
+/// The stored workflows of a project, or the global ones with `None`.
+fn stored(v: &Vault, slug: Option<&str>) -> Vec<Workflow> {
+    match slug {
+        Some(s) => list(v, &Scope::Project { slug: s.to_string(), with_global: false }),
+        None => list(v, &Scope::Global),
+    }
+}
+
+/// The project (None with `global`) and the checkout whose `.claude/workflows` install, status and sync work on. Global
+/// scripts go to `--to`, else the git checkout of the cwd, else the cwd.
+pub fn resolve_target(v: &Vault, project: Option<&str>, global: bool, to: Option<&Path>, cwd: &Path) -> Result<(Option<String>, PathBuf)> {
+    if global || project.is_some_and(|p| p.trim().eq_ignore_ascii_case("global")) {
+        let dir = match to {
+            Some(t) if t.is_relative() => cwd.join(t),
+            Some(t) => t.to_path_buf(),
+            None => crate::git::toplevel(cwd).map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf()),
+        };
+        return Ok((None, dir));
+    }
+    let slug = resolve_project(v, project, cwd)?;
+    let dir = target_dir(v, &slug, to, cwd)?;
+    Ok((Some(slug), dir))
+}
+
+fn scope_word(slug: Option<&str>) -> &'static str {
+    if slug.is_some() { "project" } else { "global" }
+}
+
+/// Points at the global scripts when a project has none of its own, the usual case for scripts saved with --global.
+fn global_hint(v: &Vault, slug: Option<&str>, verb: &str) -> String {
+    if slug.is_none() {
+        return String::new();
+    }
+    match stored(v, None).len() {
+        0 => String::new(),
+        n => format!("0 project workflows, {n} global ones, run `breadcrumb workflow {verb} --global`\n"),
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct InstallReport {
     pub dir: String,
@@ -384,12 +423,24 @@ pub struct InstallReport {
     /// What makes git ignore the scripts in the target repo, which keeps them out of its commits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ignored_by: Option<String>,
+    pub global: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
 }
 
-pub fn install(v: &Vault, slug: &str, dir: &Path, force: bool) -> Result<InstallReport> {
+pub fn install(v: &Vault, slug: Option<&str>, dir: &Path, force: bool) -> Result<InstallReport> {
     let local_dir = dir.join(LOCAL_DIR);
-    let mut rep = InstallReport { dir: path_str(&local_dir), ignored_by: crate::git::ignored_by(dir, &format!("{LOCAL_DIR}/probe.js")), ..Default::default() };
-    for w in list(v, &Scope::Project { slug: slug.to_string(), with_global: false }) {
+    let mut rep = InstallReport {
+        dir: path_str(&local_dir),
+        ignored_by: crate::git::ignored_by(dir, &format!("{LOCAL_DIR}/probe.js")),
+        global: slug.is_none(),
+        ..Default::default()
+    };
+    let ws = stored(v, slug);
+    if ws.is_empty() {
+        rep.hint = global_hint(v, slug, "install");
+    }
+    for w in ws {
         let content = read_text(&w.path)?;
         let dest = local_dir.join(format!("{}.js", w.name));
         match std::fs::read_to_string(&dest) {
@@ -407,7 +458,15 @@ pub fn install(v: &Vault, slug: &str, dir: &Path, force: bool) -> Result<Install
 pub fn install_text(r: &InstallReport) -> String {
     let mut out = format!("{}\n", r.dir);
     if r.installed.is_empty() && r.unchanged.is_empty() && r.differ.is_empty() {
-        out.push_str("no workflows stored for this project, save some with `breadcrumb workflow save <file.js>`\n");
+        if r.hint.is_empty() {
+            let _ = writeln!(
+                out,
+                "no {} workflows stored, save some with `breadcrumb workflow save <file.js>{}`",
+                if r.global { "global" } else { "project" },
+                if r.global { " --global" } else { "" }
+            );
+        }
+        out.push_str(&r.hint);
     }
     for n in &r.installed {
         let _ = writeln!(out, "  installed  {n}");
@@ -458,9 +517,9 @@ fn mtime(p: &Path) -> Option<DateTime<Utc>> {
 }
 
 /// Vault time is when the note was last saved, file mtimes in the vault only say when git checked them out.
-pub fn status(v: &Vault, slug: &str, dir: &Path) -> Result<Vec<FileStatus>> {
+pub fn status(v: &Vault, slug: Option<&str>, dir: &Path) -> Result<Vec<FileStatus>> {
     let local_dir = dir.join(LOCAL_DIR);
-    let stored = list(v, &Scope::Project { slug: slug.to_string(), with_global: false });
+    let stored = stored(v, slug);
     let mut out = vec![];
     for w in &stored {
         let local = local_dir.join(format!("{}.js", w.name));
@@ -474,7 +533,8 @@ pub fn status(v: &Vault, slug: &str, dir: &Path) -> Result<Vec<FileStatus>> {
         };
         out.push(FileStatus { name: w.name.clone(), state, local: path_str(&local) });
     }
-    for p in js_files(&local_dir) {
+    // Local scripts belong to the checkout's project, so global status only compares the global ones.
+    for p in js_files(&local_dir).into_iter().filter(|_| slug.is_some()) {
         let name = stem(&p);
         if !stored.iter().any(|w| w.name == name) {
             out.push(FileStatus { name, state: State::OnlyLocal, local: path_str(&p) });
@@ -483,10 +543,11 @@ pub fn status(v: &Vault, slug: &str, dir: &Path) -> Result<Vec<FileStatus>> {
     Ok(out)
 }
 
-pub fn status_text(dir: &Path, st: &[FileStatus]) -> String {
+pub fn status_text(v: &Vault, slug: Option<&str>, dir: &Path, st: &[FileStatus]) -> String {
     let mut out = format!("{}\n", path_str(&dir.join(LOCAL_DIR)));
     if st.is_empty() {
-        out.push_str("no workflows in the vault or locally\n");
+        let _ = writeln!(out, "no {} workflows in the vault or locally", scope_word(slug));
+        out.push_str(&global_hint(v, slug, "install"));
     }
     for s in st {
         let _ = writeln!(out, "  {:<16} {}", s.state.label(), s.name);
@@ -495,7 +556,7 @@ pub fn status_text(dir: &Path, st: &[FileStatus]) -> String {
         out.push_str("back up local changes with `breadcrumb workflow save <file.js>`\n");
     }
     if st.iter().any(|s| s.state == State::VaultNewer || s.state == State::MissingLocally) {
-        out.push_str("restore from the vault with `breadcrumb workflow install` (--force to overwrite)\n");
+        let _ = writeln!(out, "restore from the vault with `breadcrumb workflow install{}` (--force to overwrite)", if slug.is_none() { " --global" } else { "" });
     }
     out
 }
@@ -557,6 +618,9 @@ pub struct SyncReport {
     pub commit: Option<String>,
     /// Changed local files git ignores, left out of the commit.
     pub ignored: Vec<String>,
+    pub global: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
 }
 
 impl SyncReport {
@@ -591,15 +655,20 @@ fn local_is_newer(w: &Workflow, local: &Path) -> bool {
 /// Two-way sync of the project's stored workflows with `<dir>/.claude/workflows`. A file changed on one side since the
 /// last sync goes to the other, one changed on both is a conflict left alone unless `force`, which copies the newer side.
 /// Without a recorded last sync the newer side wins. Missing files are copied, deletions are not synced.
-pub fn sync(v: &Vault, slug: &str, dir: &Path, force: bool, commit: bool, cwd: &Path) -> Result<SyncReport> {
+pub fn sync(v: &Vault, slug: Option<&str>, dir: &Path, force: bool, commit: bool, cwd: &Path) -> Result<SyncReport> {
     let local_dir = dir.join(LOCAL_DIR);
-    let key = sync_key(slug, &local_dir);
+    let key = sync_key(slug.unwrap_or("global"), &local_dir);
     let mut all_bases = load_bases(v);
     let mut bases = all_bases.remove(&key).unwrap_or_default();
-    let stored = list(v, &Scope::Project { slug: slug.to_string(), with_global: false });
+    let stored = stored(v, slug);
     let mut names: Vec<String> = stored.iter().map(|w| w.name.clone()).collect();
-    names.extend(js_files(&local_dir).iter().map(|p| stem(p)).filter(|n| !stored.iter().any(|w| &w.name == n)));
-    let mut rep = SyncReport { dir: path_str(&local_dir), ..Default::default() };
+    if slug.is_some() {
+        names.extend(js_files(&local_dir).iter().map(|p| stem(p)).filter(|n| !stored.iter().any(|w| &w.name == n)));
+    }
+    let mut rep = SyncReport { dir: path_str(&local_dir), global: slug.is_none(), ..Default::default() };
+    if names.is_empty() {
+        rep.hint = global_hint(v, slug, "sync");
+    }
     let mut to_vault = vec![];
     let mut to_local = vec![];
     for name in names {
@@ -647,7 +716,7 @@ pub fn sync(v: &Vault, slug: &str, dir: &Path, force: bool, commit: bool, cwd: &
         rep.files.push(SyncFile { name, action, forced });
     }
     if !to_vault.is_empty() {
-        save(v, &to_vault, Some(slug), false, cwd)?;
+        save(v, &to_vault, slug, slug.is_none(), cwd)?;
     }
     all_bases.insert(key, bases);
     atomic_write(&sync_state_path(v), serde_json::to_string_pretty(&all_bases)?.as_bytes())?;
@@ -695,7 +764,8 @@ fn commit_local(dir: &Path, files: &[PathBuf], rep: &mut SyncReport) -> Result<(
 pub fn sync_text(r: &SyncReport) -> String {
     let mut out = format!("{}\n", r.dir);
     if r.files.is_empty() {
-        out.push_str("no workflows in the vault or locally\n");
+        let _ = writeln!(out, "no {} workflows in the vault or locally", if r.global { "global" } else { "project" });
+        out.push_str(&r.hint);
     }
     for f in &r.files {
         let _ = writeln!(out, "  {:<16} {}{}", f.action.label(), f.name, if f.forced { " (conflict, newer side forced)" } else { "" });
@@ -717,7 +787,7 @@ pub fn sync_text(r: &SyncReport) -> String {
 pub fn drift_line(v: &Vault, slug: &str, cwd: &Path) -> Option<String> {
     let dir = target_dir(v, slug, None, cwd).ok()?;
     let drift: Vec<String> =
-        status(v, slug, &dir).ok()?.iter().filter(|s| s.state != State::Same).map(|s| format!("{} ({})", s.name, s.state.label())).collect();
+        status(v, Some(slug), &dir).ok()?.iter().filter(|s| s.state != State::Same).map(|s| format!("{} ({})", s.name, s.state.label())).collect();
     if drift.is_empty() {
         return None;
     }

@@ -118,22 +118,22 @@ fn install_refuses_to_overwrite_differing_files() {
 
     let clone = d.path().join("demo-app-clone");
     fs::create_dir_all(&clone).unwrap();
-    let r = workflow::install(&v, "demo-app", &clone, false).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &clone, false).unwrap();
     assert_eq!(r.installed, vec!["review"]);
     let local = clone.join(".claude/workflows/review.js");
     assert_eq!(fs::read_to_string(&local).unwrap(), SCRIPT);
 
-    let r = workflow::install(&v, "demo-app", &clone, false).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &clone, false).unwrap();
     assert_eq!(r.unchanged, vec!["review"]);
 
     fs::write(&local, "local edit").unwrap();
-    let r = workflow::install(&v, "demo-app", &clone, false).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &clone, false).unwrap();
     assert_eq!(r.differ, vec!["review"]);
     assert!(r.installed.is_empty());
     assert_eq!(fs::read_to_string(&local).unwrap(), "local edit");
     assert!(workflow::install_text(&r).contains("--force"));
 
-    let r = workflow::install(&v, "demo-app", &clone, true).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &clone, true).unwrap();
     assert_eq!(r.installed, vec!["review"]);
     assert_eq!(fs::read_to_string(&local).unwrap(), SCRIPT);
 
@@ -163,7 +163,7 @@ fn status_reports_every_state() {
     fs::write(wf.join("same.js"), "export default 1").unwrap();
     workflow::save(&v, &[wf.join("same.js")], None, false, &proj).unwrap();
 
-    let st = workflow::status(&v, "demo-app", &proj).unwrap();
+    let st = workflow::status(&v, Some("demo-app"), &proj).unwrap();
     let state = |n: &str| st.iter().find(|s| s.name == n).map(|s| s.state);
     assert_eq!(state("review"), Some(State::LocalNewer));
     assert_eq!(state("older"), Some(State::VaultNewer));
@@ -195,11 +195,11 @@ fn install_into_a_repo_that_ignores_the_scripts_says_so() {
     let repo = d.path().join("ignoring-clone");
     fs::create_dir_all(&repo).unwrap();
     common::git(&repo, &["init", "-q"]);
-    let r = workflow::install(&v, "demo-app", &repo, false).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &repo, false).unwrap();
     assert!(r.ignored_by.is_none() && !workflow::install_text(&r).contains("git ignores"));
 
     fs::write(repo.join(".gitignore"), "target/\n.claude/\n").unwrap();
-    let r = workflow::install(&v, "demo-app", &repo, false).unwrap();
+    let r = workflow::install(&v, Some("demo-app"), &repo, false).unwrap();
     assert_eq!(r.ignored_by.as_deref(), Some(".gitignore:2 .claude/"));
     assert!(workflow::install_text(&r).contains("note: git ignores them here (.gitignore:2 .claude/), keep them out of the repo's commits"));
 }
@@ -235,7 +235,7 @@ fn sync_copies_each_side_to_the_other_by_what_changed() {
     fs::write(wf.join("draft.js"), "export const meta = { name: 'draft' }").unwrap();
     save_elsewhere(&v, d.path(), "gone", "export const meta = { name: 'gone' }");
 
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(
         actions(&r),
         vec![("gone".into(), SyncAction::ToLocal, false), ("review".into(), SyncAction::Same, false), ("draft".into(), SyncAction::ToVault, false)]
@@ -246,17 +246,17 @@ fn sync_copies_each_side_to_the_other_by_what_changed() {
     // The vault copy changed elsewhere and is older than the local file, the recorded base still sends it here.
     save_elsewhere(&v, d.path(), "review", "vault edit 2");
     fs::write(&file, SCRIPT).unwrap();
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(actions(&r)[2], ("review".into(), SyncAction::ToLocal, false));
     assert_eq!(fs::read_to_string(&file).unwrap(), "vault edit 2");
 
     fs::write(&file, "local edit 3").unwrap();
     age(&file, 30);
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(actions(&r)[2], ("review".into(), SyncAction::ToVault, false));
     assert_eq!(stored(&v, "review"), "local edit 3");
 
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert!(r.files.iter().all(|f| f.action == SyncAction::Same), "{:?}", actions(&r));
     assert_eq!(r.files.len(), 3);
 }
@@ -266,7 +266,7 @@ fn sync_without_a_base_takes_the_newer_side() {
     let (d, v, proj, file) = setup();
     save_elsewhere(&v, d.path(), "review", "vault copy");
     age(&file, 30);
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(actions(&r), vec![("review".into(), SyncAction::ToLocal, false)]);
     assert_eq!(fs::read_to_string(&file).unwrap(), "vault copy");
 }
@@ -275,11 +275,11 @@ fn sync_without_a_base_takes_the_newer_side() {
 fn sync_reports_a_conflict_and_force_takes_the_newer_side() {
     let (d, v, proj, file) = setup();
     workflow::save(&v, &[file.clone()], None, false, &proj).unwrap();
-    workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
 
     save_elsewhere(&v, d.path(), "review", "vault side");
     fs::write(&file, "local side").unwrap();
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(actions(&r), vec![("review".into(), SyncAction::Conflict, false)]);
     assert_eq!(r.conflicts(), vec!["review"]);
     assert_eq!(fs::read_to_string(&file).unwrap(), "local side");
@@ -287,14 +287,14 @@ fn sync_reports_a_conflict_and_force_takes_the_newer_side() {
     assert!(workflow::sync_text(&r).contains("--force"));
 
     // Still a conflict on the next run, the base only moves when a file is settled.
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(r.conflicts(), vec!["review"]);
 
     age(&file, 30);
-    let r = workflow::sync(&v, "demo-app", &proj, true, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, true, false, &proj).unwrap();
     assert_eq!(actions(&r), vec![("review".into(), SyncAction::ToLocal, true)]);
     assert_eq!(fs::read_to_string(&file).unwrap(), "vault side");
-    let r = workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert_eq!(actions(&r), vec![("review".into(), SyncAction::Same, false)]);
 }
 
@@ -314,13 +314,13 @@ fn sync_commit_commits_only_the_workflow_files_it_changed() {
     common::git(&proj, &["add", "-A"]);
     common::git(&proj, &["commit", "-q", "-m", "init"]);
     workflow::save(&v, &[file.clone()], None, false, &proj).unwrap();
-    workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
 
     save_elsewhere(&v, d.path(), "review", "from the vault");
     save_elsewhere(&v, d.path(), "fresh", "new one");
     fs::write(proj.join("notes.txt"), "staged, not ours").unwrap();
     common::git(&proj, &["add", "notes.txt"]);
-    let r = workflow::sync(&v, "demo-app", &proj, false, true, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, true, &proj).unwrap();
     assert!(r.commit.is_some());
     assert_eq!(common::git(&proj, &["log", "-1", "--format=%B"]).trim(), workflow::SYNC_COMMIT_MSG);
     let files = common::git(&proj, &["show", "--name-only", "--format=", "HEAD"]);
@@ -329,7 +329,7 @@ fn sync_commit_commits_only_the_workflow_files_it_changed() {
     assert_eq!(common::git(&proj, &["rev-list", "--count", "HEAD"]), "2");
 
     // Nothing changed, nothing committed.
-    let r = workflow::sync(&v, "demo-app", &proj, false, true, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, true, &proj).unwrap();
     assert_eq!(r.commit, None);
     assert_eq!(common::git(&proj, &["rev-list", "--count", "HEAD"]), "2");
 }
@@ -343,7 +343,7 @@ fn sync_commit_leaves_ignored_workflow_files_out() {
     common::git(&proj, &["commit", "-q", "-m", "init"]);
     workflow::save(&v, &[file], None, false, &proj).unwrap();
     save_elsewhere(&v, d.path(), "fresh", "new one");
-    let r = workflow::sync(&v, "demo-app", &proj, false, true, &proj).unwrap();
+    let r = workflow::sync(&v, Some("demo-app"), &proj, false, true, &proj).unwrap();
     assert_eq!((r.commit.clone(), r.ignored.clone()), (None, vec!["fresh".to_string()]));
     assert_eq!(common::git(&proj, &["rev-list", "--count", "HEAD"]), "1");
     assert!(workflow::sync_text(&r).contains("git ignores: fresh"));
@@ -369,6 +369,28 @@ fn digest_names_drifted_workflows_in_one_line() {
         vec!["Workflows drift from the vault: land (vault newer), review (local newer), draft (only local), run `breadcrumb workflow sync`"]
     );
 
-    workflow::sync(&v, "demo-app", &proj, false, false, &proj).unwrap();
+    workflow::sync(&v, Some("demo-app"), &proj, false, false, &proj).unwrap();
     assert!(!digest(&v).contains("drift"));
+}
+
+#[test]
+fn global_workflows_install_check_and_sync_with_global_and_a_project_run_points_at_them() {
+    let (d, v, proj, file) = setup();
+    workflow::save(&v, &[file], None, true, &proj).unwrap();
+    let fresh = d.path().join("other-machine");
+    fs::create_dir_all(&fresh).unwrap();
+
+    let r = workflow::install(&v, Some("demo-app"), &fresh, false).unwrap();
+    assert!(r.installed.is_empty() && r.hint.contains("1 global") && r.hint.contains("--global"), "{r:?}");
+    let (slug, dir) = workflow::resolve_target(&v, None, true, Some(&fresh), &fresh).unwrap();
+    assert!(slug.is_none() && dir == fresh);
+    let r = workflow::install(&v, None, &fresh, false).unwrap();
+    assert!(r.global && r.installed == vec!["review"], "{r:?}");
+    let st = workflow::status(&v, None, &fresh).unwrap();
+    assert_eq!(st.len(), 1, "{st:?}");
+
+    fs::write(fresh.join(".claude/workflows/review.js"), format!("{SCRIPT}\n// tweak\n")).unwrap();
+    let s = workflow::sync(&v, None, &fresh, false, false, &fresh).unwrap();
+    assert!(s.global && !s.files.is_empty(), "{s:?}");
+    assert!(fs::read_to_string(v.root.join("global/workflows/review.js")).unwrap().contains("// tweak"));
 }

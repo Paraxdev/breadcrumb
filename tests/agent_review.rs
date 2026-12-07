@@ -14,7 +14,7 @@ fn built_by(v: &Vault, id: &str, who: &str) {
 }
 
 fn by(who: &str, evidence: Option<&str>) -> ReviewBy {
-    ReviewBy { by: Some(who.into()), evidence: evidence.map(str::to_string), by_user: false }
+    ReviewBy { by: Some(who.into()), evidence: evidence.map(str::to_string), by_user: false, evidence_files: vec![] }
 }
 
 fn agents(v: &mut Vault) {
@@ -66,7 +66,7 @@ fn agent_review_fail_keeps_reason_and_evidence_and_the_user_on_the_web_is_exempt
     assert!(r.note.body.contains("review failed: button does nothing\nchecked: clicked it twice"), "{}", r.note.body);
 
     built_by(&v, &a.id, "builder");
-    let r = backlog::review_pass(&v, &a.id, ReviewBy { by: Some("builder".into()), evidence: None, by_user: true }).unwrap();
+    let r = backlog::review_pass(&v, &a.id, ReviewBy { by: Some("builder".into()), evidence: None, by_user: true, evidence_files: vec![] }).unwrap();
     assert_eq!(r.to, "done", "the user's own verdict is not held to agent rules");
 }
 
@@ -209,7 +209,7 @@ fn user_steps_are_plain_steps_for_a_user_review_and_the_web_pass_finishes_them()
     agents(&mut v);
     let b = common::add(&v, "Other", "feature", Some("app"), &[]);
     user_steps(&v, &b.id);
-    let r = backlog::review_pass(&v, &b.id, ReviewBy { by: Some("web".into()), evidence: None, by_user: true }).unwrap();
+    let r = backlog::review_pass(&v, &b.id, ReviewBy { by: Some("web".into()), evidence: None, by_user: true, evidence_files: vec![] }).unwrap();
     assert_eq!(r.to, "done");
     let c = common::add(&v, "Failing", "feature", Some("app"), &[]);
     user_steps(&v, &c.id);
@@ -408,4 +408,33 @@ fn review_all_json_says_who_checks_each_item() {
     let j: serde_json::Value = serde_json::from_str(&out).unwrap();
     let by = |id: &str| j["items"].as_array().unwrap().iter().find(|i| i["id"] == id).unwrap()["review_by"].clone();
     assert_eq!((by(&a.id), by(&w.id)), (serde_json::json!("agent"), serde_json::json!("user")), "{out}");
+}
+
+#[test]
+fn a_review_gate_step_passes_only_when_named_with_an_evidence_file_recorded_with_its_hash() {
+    let (d, v) = common::vault();
+    breadcrumb::ops::project_link(&v, "app", &d.path().join("app"), None).unwrap();
+    assert!(breadcrumb::config::set_in(&v, "app", "review_gate", "src/ui").is_err(), "a rule needs its step");
+    breadcrumb::config::set_in(&v, "app", "review_gate", "src/ui/**=Rendered: screenshot at 1080p").unwrap();
+    let mut a = common::add(&v, "HUD rework", "feature", Some("app"), &[]);
+    a.set_field("paths", serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("src/ui/hud.rs".into())]));
+    v.write_note(&mut a).unwrap();
+    let r = backlog::move_item(&v, &a.id, MoveReq { state: "review".into(), steps: vec!["Run it".into()], by: Some("builder".into()), ..Default::default() }).unwrap();
+    assert!(backlog::open_gate_steps(&r.note).len() == 1, "{:?}", r.note.field("acceptance"));
+
+    let rb = |files: Vec<String>| ReviewBy { by: Some("rev".into()), evidence: Some("looked at it".into()), by_user: false, evidence_files: files };
+    let e = backlog::move_item(&v, &a.id, backlog::verdict_req(backlog::Verdict::Pass, rb(vec![]), None)).unwrap_err().to_string();
+    assert!(e.contains("gate step 2") && e.contains("--evidence-file"), "{e}");
+    let e = backlog::move_item(&v, &a.id, backlog::verdict_req(backlog::Verdict::Pass, rb(vec![]), Some(backlog::Check::Some(vec![1, 2])))).unwrap_err().to_string();
+    assert!(e.contains("needs an evidence file"), "{e}");
+    let missing = d.path().join("nope.png").to_string_lossy().to_string();
+    assert!(backlog::move_item(&v, &a.id, backlog::verdict_req(backlog::Verdict::Pass, rb(vec![missing]), Some(backlog::Check::Some(vec![1, 2])))).is_err());
+
+    let shot = d.path().join("hud.png");
+    std::fs::write(&shot, b"png bytes").unwrap();
+    backlog::move_item(&v, &a.id, backlog::verdict_req(backlog::Verdict::Pass, rb(vec![shot.to_string_lossy().to_string()]), Some(backlog::Check::Some(vec![1, 2])))).unwrap();
+    let n = v.get(&a.id).unwrap();
+    assert!(backlog::open_gate_steps(&n).is_empty());
+    let checked = serde_yaml::to_string(n.field("checked_by").unwrap()).unwrap();
+    assert!(checked.contains("hud.png") && checked.contains("sha256") && checked.contains("looked at it"), "{checked}");
 }
