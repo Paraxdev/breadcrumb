@@ -521,20 +521,33 @@ pub enum Cmd {
         /// Release the claim instead, the same as `release`
         #[arg(long)]
         release: bool,
+        /// With --release, leave an in-progress item in progress instead of putting it back in the queue
+        #[arg(long, requires = "release")]
+        keep_state: bool,
         /// Project of a track:<name> (default: detected from the current directory), an id ignores it
         #[arg(long, short = 'p', value_name = "SLUG")]
         project: Option<String>,
     },
-    /// Release the claim on an item
+    /// Release the claim on an item, an in-progress one goes back to queued so `next` hands it out again
     Release {
-        /// Item id or slug
-        id: String,
+        /// Item id or slug, or none with --assignee
+        #[arg(required_unless_present = "assignee")]
+        id: Option<String>,
         /// Session name (default: $BREADCRUMB_SESSION, else the Claude Code session id)
         #[arg(long)]
         by: Option<String>,
         /// Release another session's fresh claim or handoff
         #[arg(long)]
         force: bool,
+        /// Release every open item this name holds, in one vault commit, for an agent that died
+        #[arg(long, value_name = "NAME", conflicts_with = "id")]
+        assignee: Option<String>,
+        /// Leave an in-progress item in progress instead of putting it back in the queue
+        #[arg(long)]
+        keep_state: bool,
+        /// A paragraph appended to the item with the release, like where the work stopped
+        #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+        note: Option<String>,
         /// Project of a track:<name> (default: detected from the current directory), an id ignores it
         #[arg(long, short = 'p', value_name = "SLUG")]
         project: Option<String>,
@@ -1353,6 +1366,9 @@ pub struct AddArgs {
     /// Short specific title, or give it with --title
     #[arg(value_name = "TITLE", required_unless_present = "title_flag", conflicts_with = "title_flag", allow_hyphen_values = true)]
     pub title: Option<String>,
+    /// Words after the title become the body
+    #[arg(value_name = "BODY")]
+    pub rest: Vec<String>,
     /// Short specific title, the same as the positional one
     #[arg(long = "title", short = 't', value_name = "TITLE")]
     pub title_flag: Option<String>,
@@ -1387,7 +1403,7 @@ pub struct AddArgs {
     #[arg(long, alias = "pinned")]
     pub pin: bool,
     /// Body text, "-" reads stdin
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(long, short = 'b', alias = "text", allow_hyphen_values = true)]
     pub body: Option<String>,
     /// File holding the body text
     #[arg(long, conflicts_with = "body")]
@@ -1407,12 +1423,15 @@ pub struct AddArgs {
     /// Short name, two to four words with hyphens, generated from the title when left out, a name that breaks the rule is repaired
     #[arg(long)]
     pub slug: Option<String>,
-    /// The same as --field priority=P
-    #[arg(long, hide = true)]
+    /// Priority p0 to p3, the same as --field priority=P
+    #[arg(long)]
     pub priority: Option<String>,
-    /// The same as --field state=S
-    #[arg(long, hide = true)]
+    /// Backlog state, the same as --field state=S
+    #[arg(long)]
     pub state: Option<String>,
+    /// Put the new item straight on the queue, the same as --state queued
+    #[arg(long, conflicts_with = "state")]
+    pub queue: bool,
     /// Taken and ignored, add records no author
     #[arg(long, hide = true)]
     pub by: Option<String>,
@@ -1491,8 +1510,12 @@ pub struct UpdateArgs {
     /// The same as --field state=S
     #[arg(long, hide = true)]
     pub state: Option<String>,
-    #[command(flatten)]
-    pub _p: IgnoredProject,
+    /// Move the note to this project, keeping its id
+    #[arg(long, short = 'p', value_name = "SLUG")]
+    pub project: Option<String>,
+    /// Move the note to global, keeping its id
+    #[arg(long, conflicts_with = "project")]
+    pub global: bool,
 }
 
 struct Out {
@@ -1737,7 +1760,16 @@ pub fn run(cli: Cli) -> Result<i32> {
         Cmd::Project(pc) => project_cmd(&out, &open()?, pc, &cwd)?,
         Cmd::Add(a) => {
             if let Some(t) = &a.title {
+                if t.starts_with('-')
+                    && !a.rest.is_empty()
+                    && let Some((m, _)) = mistyped_flag()
+                {
+                    return Err(UsageError(m).into());
+                }
                 not_a_flag(t, "add <flags>")?;
+            }
+            if !a.rest.is_empty() && (a.body.is_some() || a.body_file.is_some()) {
+                return Err(UsageError(format!("words after the title and --body both give the body, put \"{}\" in --body or quote it into the title", a.rest.join(" "))).into());
             }
             let v = open()?;
             let project = ops::target_project(&v, a.project.as_deref(), a.global, &cwd)?;
@@ -1752,9 +1784,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                 kind: a.kind,
                 project,
                 tags: a.tags,
-                fields: ops::with_field(ops::with_field(ops::with_said(ops::with_field(ops::with_field(ops::parse_field_args(&a.fields)?, crate::digest::SUMMARY_KEY, a.summary), crate::note::EXPIRES_KEY, a.expires), a.said, a.said_on), "priority", a.priority), "state", a.state),
+                fields: ops::with_field(ops::with_field(ops::with_said(ops::with_field(ops::with_field(ops::parse_field_args(&a.fields)?, crate::digest::SUMMARY_KEY, a.summary), crate::note::EXPIRES_KEY, a.expires), a.said, a.said_on), "priority", a.priority), "state", a.state.or(a.queue.then(|| "queued".to_string()))),
                 pinned: a.pin,
-                body: read_body_arg(a.body, a.body_file)?,
+                body: if a.rest.is_empty() { read_body_arg(a.body, a.body_file)? } else { Some(a.rest.join(" ")) },
                 source: a.source,
                 links,
                 paths: a.paths,
@@ -1883,8 +1915,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                     ..Default::default()
                 },
             )?;
-            let home = n.project.as_deref().unwrap_or("global");
-            let ignored = u._p.ignored_project.filter(|p| !p.eq_ignore_ascii_case(home)).map(|p| format!("\n-p {p} was ignored, the note stays in {home}, no command moves a note to another project")).unwrap_or_default();
+            let target = if u.global { Some(None) } else { u.project.as_deref().map(Some) };
+            let (n, ignored) = match target {
+                Some(t) => match ops::rehome(&v, &n.id, t)? {
+                    Some(m) => {
+                        let line = format!("\nmoved to {}", m.project.as_deref().unwrap_or("global"));
+                        (m, line)
+                    }
+                    None => (n, String::new()),
+                },
+                None => (n, String::new()),
+            };
             let notes: String = notes.iter().map(|m| format!("\n{m}")).collect();
             out.emit(format!("updated {}  {}{notes}{}{ignored}", n.id, n.title, crate::lifecycle::superseded_text(&v, &u.supersedes)), n.to_json());
         }
@@ -1893,7 +1934,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             not_a_flag(&text, &format!("append {id}"))?;
             let text = read_body_arg(Some(text), None)?.unwrap_or_default();
             let n = ops::append(&open()?, &id, &text)?;
-            out.emit(format!("appended to {}  {}", n.id, n.title), n.to_json());
+            let who = crate::session::writer_signature().map(|w| format!(" as {w}")).unwrap_or_default();
+            out.emit(format!("appended to {}{who}  {}", n.id, n.title), n.to_json());
         }
         Cmd::Slugs { backfill, open_only, project, yes } => {
             let v = open()?;
@@ -2168,10 +2210,11 @@ pub fn run(cli: Cli) -> Result<i32> {
             let sc = ops::resolve_scope(&v, &scope.sel(), &cwd)?;
             let me = backlog::session_name(by.as_deref());
             let claim_by = if claim { Some(me.clone().unwrap_or_else(|| backlog::DEFAULT_ACTOR.to_string())) } else { None };
-            match backlog::next_notice(&v, &sc, assignee.as_deref(), claim_by.as_deref(), me.as_deref())? {
+            let pick = backlog::claim_scope(&sc, claim);
+            match backlog::next_notice(&v, &pick, assignee.as_deref(), claim_by.as_deref(), me.as_deref())? {
                 Some((n, notice)) => {
                     let head = if claim_by.is_some() { "claimed" } else { "next" };
-                    let mut text = format!("{head}: {}\n{notice}", backlog::item_summary(&n));
+                    let mut text = format!("{head}: {}{}\n{notice}", backlog::item_summary(&n), backlog::outside_mark(&sc, &n));
                     if !n.body.trim().is_empty() {
                         text.push('\n');
                         text.push_str(n.body.trim());
@@ -2179,7 +2222,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     out.emit(text, n.to_json());
                 }
-                None => out.emit(format!("no unblocked queued items in {}", sc.label()), Json::Null),
+                None => out.emit(backlog::nothing_next_text(&v, &pick, &sc, assignee.as_deref(), me.as_deref())?, Json::Null),
             }
         }
         Cmd::Lease { name, by, force, release: true, .. } => {
@@ -2204,8 +2247,11 @@ pub fn run(cli: Cli) -> Result<i32> {
             let text = if all.is_empty() { "no leases on this machine".to_string() } else { all.iter().map(crate::lease::line).collect::<Vec<_>>().join("\n") };
             out.emit(text, serde_json::to_value(&all)?);
         }
-        Cmd::Claim { id, by, force, release: true, project } => release_cmd(&out, &open()?, &cwd, &id, by.as_deref(), force, project.as_deref())?,
-        Cmd::Claim { id, by, force, release: false, project } => {
+        Cmd::Claim { id, by, force, release: true, project, keep_state } => {
+            let opts = backlog::ReleaseOpts { force, keep_state, note: None };
+            release_cmd(&out, &open()?, &cwd, &id, by.as_deref(), &opts, project.as_deref())?
+        }
+        Cmd::Claim { id, by, force, release: false, project, .. } => {
             let v = open()?;
             if let Some(h) = crate::lifecycle::claim_handoff(&v, &id, track_project(&v, &id, project.as_deref(), &cwd)?.as_deref(), by.as_deref(), false, force)? {
                 out.emit(crate::lifecycle::take_text(&h, false), h.to_json());
@@ -2284,7 +2330,20 @@ pub fn run(cli: Cli) -> Result<i32> {
             let n = question::withdraw(&open()?, &qid, &by)?;
             out.emit(format!("withdrew the question on {}", backlog::item_summary(&n)), n.to_json());
         }
-        Cmd::Release { id, by, force, project } => release_cmd(&out, &open()?, &cwd, &id, by.as_deref(), force, project.as_deref())?,
+        Cmd::Release { id, by, force, project, assignee, keep_state, note } => {
+            let opts = backlog::ReleaseOpts { force: force || assignee.is_some(), keep_state, note };
+            let v = open()?;
+            match (id, assignee) {
+                (_, Some(who)) => {
+                    let by = backlog::session_name(by.as_deref()).unwrap_or_else(|| backlog::DEFAULT_ACTOR.to_string());
+                    let done = backlog::release_held_by(&v, &who, &by, &opts)?;
+                    let text = if done.is_empty() { format!("{who} holds no open items") } else { done.iter().map(backlog::Released::text).collect::<Vec<_>>().join("\n") };
+                    out.emit(text, Json::Array(done.iter().map(|r| json!({"note": r.note.to_json(), "requeued": r.requeued})).collect()));
+                }
+                (Some(id), None) => release_cmd(&out, &v, &cwd, &id, by.as_deref(), &opts, project.as_deref())?,
+                (None, None) => bail!("release takes an item id, or --assignee <name> for every item a name holds"),
+            }
+        }
         Cmd::Move { ids, state, position, resolution, shipped_in, by, check, steps, release_note, refs, note, .. } => {
             if let Some(pos) = backlog::queue_position(&state, position.as_deref())? {
                 let [id] = ids.as_slice() else {
@@ -2658,7 +2717,7 @@ fn forgiven(mut e: clap::Error, args: &[String]) -> std::result::Result<Reading,
             None => l,
         }
     };
-    if e.kind() == ErrorKind::UnknownArgument
+    if matches!(e.kind(), ErrorKind::UnknownArgument | ErrorKind::ArgumentConflict)
         && let Some((m, flag)) = mistyped_flag()
     {
         eprintln!("error: {m}");
@@ -2752,14 +2811,14 @@ fn track_project(v: &Vault, id: &str, project: Option<&str>, cwd: &Path) -> Resu
     ops::track_project(v, id, project, false, cwd)
 }
 
-fn release_cmd(out: &Out, v: &Vault, cwd: &Path, id: &str, by: Option<&str>, force: bool, project: Option<&str>) -> Result<()> {
-    if let Some(h) = crate::lifecycle::claim_handoff(v, id, track_project(v, id, project, cwd)?.as_deref(), by, true, force)? {
+fn release_cmd(out: &Out, v: &Vault, cwd: &Path, id: &str, by: Option<&str>, opts: &backlog::ReleaseOpts, project: Option<&str>) -> Result<()> {
+    if let Some(h) = crate::lifecycle::claim_handoff(v, id, track_project(v, id, project, cwd)?.as_deref(), by, true, opts.force)? {
         out.emit(crate::lifecycle::take_text(&h, true), h.to_json());
         return Ok(());
     }
     let by = backlog::session_name(by).unwrap_or_else(|| backlog::DEFAULT_ACTOR.to_string());
-    match backlog::release(v, id, &by, force)? {
-        Some(n) => out.emit(format!("released {}", backlog::item_summary(&n)), n.to_json()),
+    match backlog::release(v, id, &by, opts)? {
+        Some(r) => out.emit(r.text(), r.note.to_json()),
         None => out.emit(format!("{id} has no claim to release"), Json::Null),
     }
     Ok(())

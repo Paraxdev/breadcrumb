@@ -452,7 +452,17 @@ impl Server {
                     },
                 )?;
                 let gone = crate::lifecycle::superseded_text(&v, &strs(a, "supersedes"));
-                let notes: String = notes.iter().map(|m| format!("\n{m}")).collect();
+                let mut notes: String = notes.iter().map(|m| format!("\n{m}")).collect();
+                let n = match s(a, "move_to") {
+                    Some(t) => match ops::rehome(&v, &n.id, (!t.trim().eq_ignore_ascii_case("global")).then_some(t.trim()))? {
+                        Some(m) => {
+                            notes.push_str(&format!("\nmoved to {}", m.project.as_deref().unwrap_or("global")));
+                            m
+                        }
+                        None => n,
+                    },
+                    None => n,
+                };
                 Ok(format!("{}{notes}{gone}", format::ack(if n.is_archived() && s(a, "status").is_some() { "archived" } else { "updated" }, &n)))
             }
             "append" => Ok(format::ack("appended", &ops::append(&v, &req_s(a, "id")?, &req_s(a, "text")?)?)),
@@ -491,10 +501,18 @@ impl Server {
                 let sc = self.scope(&v, a)?;
                 let me = backlog::session_name(s(a, "by").as_deref());
                 let claim = if b(a, "claim") { Some(me.clone().unwrap_or_else(|| backlog::DEFAULT_ACTOR.into())) } else { None };
-                match backlog::next_notice(&v, &sc, s(a, "assignee").as_deref(), claim.as_deref(), me.as_deref())? {
-                    Some((n, notice)) => Ok(format!("{}\n{notice}{}", if claim.is_some() { "claimed" } else { "next" }, format::note_compact(&n, false))),
-                    None => Ok(format!("no unblocked queued items in {}", sc.label())),
+                let pick = backlog::claim_scope(&sc, claim.is_some());
+                match backlog::next_notice(&v, &pick, s(a, "assignee").as_deref(), claim.as_deref(), me.as_deref())? {
+                    Some((n, notice)) => Ok(format!("{}{}\n{notice}{}", if claim.is_some() { "claimed" } else { "next" }, backlog::outside_mark(&sc, &n), format::note_compact(&n, false))),
+                    None => backlog::nothing_next_text(&v, &pick, &sc, s(a, "assignee").as_deref(), me.as_deref()),
                 }
+            }
+            "claim" if b(a, "release") && s(a, "assignee").is_some() => {
+                let by = backlog::session_name(s(a, "by").as_deref()).unwrap_or_else(|| backlog::DEFAULT_ACTOR.into());
+                let who = req_s(a, "assignee")?;
+                let opts = backlog::ReleaseOpts { force: true, keep_state: b(a, "keep_state"), note: s(a, "note") };
+                let done = backlog::release_held_by(&v, &who, &by, &opts)?;
+                Ok(if done.is_empty() { format!("{who} holds no open items") } else { done.iter().map(backlog::Released::text).collect::<Vec<_>>().join("\n") })
             }
             "claim" => {
                 let id = req_s(a, "id")?;
@@ -503,8 +521,9 @@ impl Server {
                 }
                 let by = backlog::session_name(s(a, "by").as_deref()).unwrap_or_else(|| backlog::DEFAULT_ACTOR.into());
                 if b(a, "release") {
-                    return Ok(match backlog::release(&v, &id, &by, b(a, "force"))? {
-                        Some(n) => format::ack("released", &n),
+                    let opts = backlog::ReleaseOpts { force: b(a, "force"), keep_state: b(a, "keep_state"), note: s(a, "note") };
+                    return Ok(match backlog::release(&v, &id, &by, &opts)? {
+                        Some(r) => format!("{}{}", format::ack("released", &r.note), if r.requeued { ", back to queued" } else { "" }),
                         None => format!("{id} has no claim to release"),
                     });
                 }
@@ -1154,7 +1173,7 @@ pub fn tool_defs() -> Vec<Value> {
     let scope = || json!({"project": {"type": "string", "description": "slug, global or all"}});
     let target = || json!({"project": {"type": "string", "description": "slug or global"}});
     let filters = || json!({"kind": st(), "tags": arr(), "limit": int()});
-    let fields = || json!({"type": "object", "description": "summary: pin's digest line, expires: date, 3d or until:id, said: user's quote, scope: projects"});
+    let fields = || json!({"type": "object", "description": "summary: digest line, expires: date, 3d or until:id, said: user's quote, scope: projects"});
     let links = || json!({"type": "array", "items": {"type": ["string", "object"]}, "description": "ids or {to, rel}"});
     let id = || json!({"id": st()});
     let refs = || json!({"type": "array", "items": {"type": "string"}, "description": "type:value, -ref drops"});
@@ -1165,9 +1184,9 @@ pub fn tool_defs() -> Vec<Value> {
         tool("search", "Full-text search, project plus global.", obj(with(with(scope(), filters()), json!({"query": st()})), &["query"])),
         tool("list", "List notes, newest first.", obj(with(with(scope(), filters()), json!({
             "status": {"type": "string", "enum": ["active", "archived", "all"]},
-            "where": {"type": ["object", "array"], "description": "{field: value} or k=v, ref=commit:sha"},
+            "where": {"type": ["object", "array"], "description": "{field: value} or k=v"},
             "sort": {"type": "string", "enum": ["updated", "created", "title"]},
-            "since": {"type": "string", "description": "date, 2h or 3d, shows who wrote"},
+            "since": {"type": "string", "description": "date, 2h or 3d"},
             "others": bl(),
         })), &[])),
         tool("get", "Read a note: full keys, body alone or last tail lines.", obj(with(id(), json!({"full": bl(), "body": bl(), "tail": int()})), &["id"])),
@@ -1176,11 +1195,11 @@ pub fn tool_defs() -> Vec<Value> {
             "kind": {"type": "string", "description": "default note"},
             "body": st(),
             "tags": arr(),
-            "fields": {"type": "object", "description": "kind fields too (state, priority, parent), see kinds; summary: pin's digest line, expires: date, 3d or until:id, said: user's quote"},
+            "fields": {"type": "object", "description": "kind fields (state, priority, parent); summary: digest line, expires: date, 3d or until:id, said: user's quote"},
             "links": links(),
             "pinned": bl(),
             "paths": paths(),
-            "slug": {"type": "string", "description": "2-4 hyphenated lowercase words, else from title"},
+            "slug": {"type": "string", "description": "2-4 words, else from title"},
             "track": st(),
             "supersedes": arr(),
         })), &["title"])),
@@ -1200,12 +1219,13 @@ pub fn tool_defs() -> Vec<Value> {
             "paths": paths(),
             "refs": refs(),
             "verify": {"type": "boolean", "description": "alone: mark accurate"},
+            "move_to": {"type": "string", "description": "slug or global"},
         })), &["id"])),
         tool("append", "Append a paragraph, date and session stamped.", obj(with(id(), json!({"text": st()})), &["id", "text"])),
         tool("link", "Add or remove a link between notes.", obj(json!({
             "from": st(),
             "to": st(),
-            "rel": {"type": "string", "description": "relates (default), blocks, depends-on, supersedes"},
+            "rel": {"type": "string", "description": "relates, blocks, depends-on, supersedes"},
             "remove": bl(),
         }), &["from", "to"])),
         tool("merge", "Merge a duplicate note into another, undo restores it.", obj(with(id(), json!({"into": st(), "undo": bl()})), &["id"])),
@@ -1216,7 +1236,7 @@ pub fn tool_defs() -> Vec<Value> {
             "resolution": {"type": "string", "description": "for rejected"},
             "shipped_in": st(),
             "check": {"type": "string", "description": "tick: all or 2,3"},
-            "steps": {"type": "array", "items": st(), "description": "review: what to try, user: prefix = user only"},
+            "steps": {"type": "array", "items": st(), "description": "what to try, user: prefix = user only"},
             "verdict": {"type": "string", "enum": ["pass", "fail"]},
             "evidence": st(),
             "release_note": st(),
@@ -1224,10 +1244,10 @@ pub fn tool_defs() -> Vec<Value> {
             "by": st(),
         })), &["id", "state"])),
         tool("next", "Top free queued item, claim starts it.", obj(with(json!({"project": st()}), json!({"claim": bl(), "by": by()})), &[])),
-        tool("claim", "Claim an item, a handoff or track:name, release frees it.", obj(with(id(), json!({"by": by(), "release": bl(), "force": {"type": "boolean", "description": "even if another holds it"}})), &["id"])),
+        tool("claim", "Claim an item, handoff or track:name, release requeues.", obj(with(id(), json!({"by": by(), "release": bl(), "keep_state": bl(), "note": st(), "assignee": st(), "force": {"type": "boolean", "description": "if another holds it"}})), &[])),
         tool("question", "Ask the user about an item (locks it unless soft) or act on an answer.", obj(json!({
             "action": {"type": "string", "enum": ["ask", "list", "answer", "ack", "defer", "withdraw"]},
-            "id": {"type": "string", "description": "item id, abc123.1 to answer, none on ask files an idea"},
+            "id": {"type": "string", "description": "item id, abc123.1 to answer, none files an idea"},
             "text": st(),
             "options": {"type": "array", "items": {"type": ["string", "object"]}},
             "multi": bl(),
@@ -1275,7 +1295,7 @@ pub fn tool_defs() -> Vec<Value> {
             "action": {"type": "string", "enum": ["brief", "list", "get", "put"]},
             "targets": {"type": "array", "items": {"type": "string"}, "description": "files, dirs or areas"},
             "area": st(),
-            "lines": {"type": "array", "items": {"type": "string"}, "description": "file:line symbol, what it does, or a note"},
+            "lines": {"type": "array", "items": {"type": "string"}, "description": "file:line symbol, what it does"},
             "paths": paths(),
             "drop": {"type": "array", "items": {"type": "string"}, "description": "file, file symbol or note"},
             "repo": st(),

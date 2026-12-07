@@ -29,14 +29,15 @@ fn claim_and_release_guard_fresh_claims_of_other_sessions() {
 
     let e = err(backlog::claim(&v, &t.id, "neocad-49", false));
     assert!(e.contains("claimed by neocad-fc") && e.contains("force"), "{e}");
-    assert!(err(backlog::release(&v, &t.id, "neocad-49", false)).contains("not neocad-49"));
+    assert!(err(backlog::release(&v, &t.id, "neocad-49", &backlog::ReleaseOpts::default())).contains("not neocad-49"));
     assert!(backlog::claim(&v, &t.id, "NEOCAD-FC", false).unwrap().body.contains("claim renewed"));
 
     let n = backlog::claim(&v, &t.id, "neocad-49", true).unwrap();
     assert!(n.body.contains("claim taken over from neocad-fc (by neocad-49)"));
-    let n = backlog::release(&v, &t.id, "neocad-49", false).unwrap().unwrap();
-    assert!(backlog::assignee(&n).is_none() && n.field("claimed").is_none());
-    assert!(backlog::release(&v, &t.id, "neocad-49", false).unwrap().is_none(), "nothing left to release");
+    let r = backlog::release(&v, &t.id, "neocad-49", &backlog::ReleaseOpts::default()).unwrap().unwrap();
+    assert!(backlog::assignee(&r.note).is_none() && r.note.field("claimed").is_none());
+    assert!(r.requeued && backlog::state(&r.note) == "queued", "a released in-progress item goes back to queued");
+    assert!(backlog::release(&v, &t.id, "neocad-49", &backlog::ReleaseOpts::default()).unwrap().is_none(), "nothing left to release");
 
     backlog::claim(&v, &t.id, "neocad-fc", false).unwrap();
     go_quiet(&v, &t.id);
