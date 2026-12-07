@@ -141,7 +141,12 @@ fn repo_notes(repo: &Path) -> RepoNotes {
     files.sort();
     for p in files {
         let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        match read_text(&p).and_then(|t| Note::parse(&t, Some(&name))) {
+        let text = read_text(&p);
+        if text.as_ref().is_ok_and(|t| t.lines().any(|l| l.starts_with("<<<<<<< "))) {
+            bad.push((name, "has git conflict markers, `breadcrumb share resolve` merges it by field".into()));
+            continue;
+        }
+        match text.and_then(|t| Note::parse(&t, Some(&name))) {
             Ok(n) if crate::id::is_valid_id(&n.id) => {
                 out.insert(n.id.clone(), (p, n));
             }
@@ -409,6 +414,9 @@ pub fn push(v: &Vault, repo: &Path, opts: &PushOpts) -> Result<Report> {
         }
         r.kinds.push(k);
     }
+    if !opts.dry_run {
+        ensure_merge_driver(repo);
+    }
     Ok(r)
 }
 
@@ -429,6 +437,8 @@ Install or update breadcrumb:
     macOS, Linux: INSTALL_SH
 
 By hand: `breadcrumb share pull`, `push`, `sync` (both), `status` and `commit` (push, then commit this folder alone).
+Two branches that changed one note merge it by field through the git merge driver `push` sets up, `breadcrumb share
+resolve` does the same for a merge already stuck on conflict markers.
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -614,4 +624,190 @@ pub fn commit(v: &Vault, repo: &Path) -> Result<CommitReport> {
 
 pub fn commit_at(v: &Vault, repo: Option<&Path>, cwd: &Path) -> Result<CommitReport> {
     commit(v, &repo_or_cwd(repo, cwd)?)
+}
+
+pub const MERGE_ATTR: &str = "notes/*.md merge=breadcrumb";
+
+/// Points git at `share merge` for the shared notes, so two worktrees or collaborators that both changed a note merge
+/// it by field instead of leaving conflict markers. Best effort, false when the repo is no git checkout.
+pub fn ensure_merge_driver(repo: &Path) -> bool {
+    if crate::git::toplevel(repo).is_none() {
+        return false;
+    }
+    let attrs = repo.join(DIR).join(".gitattributes");
+    let text = read_text(&attrs).unwrap_or_default();
+    if !text.lines().any(|l| l.trim() == MERGE_ATTR) {
+        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        if atomic_write(&attrs, format!("{text}{sep}{MERGE_ATTR}\n").as_bytes()).is_err() {
+            return false;
+        }
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.file_stem().is_some_and(|s| s == "breadcrumb" || s == "crumb"))
+        // git runs the driver through sh, which eats backslashes.
+        .map(|p| path_str(&p).replace('\\', "/"))
+        .unwrap_or_else(|| "breadcrumb".into());
+    let driver = format!("\"{exe}\" share merge %O %A %B");
+    if crate::git::ok(repo, &["config", "--get", "merge.breadcrumb.driver"]).ok().as_deref() != Some(driver.as_str()) {
+        let _ = crate::git::ok(repo, &["config", "merge.breadcrumb.name", "breadcrumb note merge"]);
+        return crate::git::ok(repo, &["config", "merge.breadcrumb.driver", &driver]).is_ok();
+    }
+    true
+}
+
+fn split_history(body: &str) -> (String, Vec<String>, String) {
+    let lines: Vec<&str> = body.lines().collect();
+    let Some(h) = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("## history")) else { return (body.to_string(), vec![], String::new()) };
+    let end = lines.iter().enumerate().skip(h + 1).find(|(_, l)| l.starts_with("# ") || l.starts_with("## ")).map_or(lines.len(), |(i, _)| i);
+    let entries = lines[h + 1..end].iter().filter(|l| !l.trim().is_empty()).map(|l| l.to_string()).collect();
+    (lines[..h].join("\n"), entries, lines[end..].join("\n"))
+}
+
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur: Vec<&str> = vec![];
+    for l in text.lines() {
+        if l.trim().is_empty() {
+            if !cur.is_empty() {
+                out.push(cur.join("\n"));
+                cur.clear();
+            }
+        } else {
+            cur.push(l);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.join("\n"));
+    }
+    out
+}
+
+/// Merges two edits of one shared note: the newer `updated` wins the fields and its text, paragraphs only the older
+/// side added are kept after it, tags, links and history entries are unioned, and the later verify stays. None when
+/// either side is no note or they are different notes, the caller then falls back to a line merge.
+pub fn merge_texts(base: Option<&str>, ours: &str, theirs: &str) -> Option<String> {
+    let a = Note::parse(ours, None).ok()?;
+    let b = Note::parse(theirs, None).ok()?;
+    if a.id != b.id || !crate::id::is_valid_id(&a.id) {
+        return None;
+    }
+    let base = base.and_then(|t| Note::parse(t, None).ok()).filter(|n| n.id == a.id);
+    let (newer, older) = if b.updated > a.updated { (b, a) } else { (a, b) };
+    let mut out = newer.clone();
+    for t in &older.tags {
+        if !out.tags.contains(t) {
+            out.tags.push(t.clone());
+        }
+    }
+    for l in &older.links {
+        if !out.links.iter().any(|x| x.to == l.to && x.rel == l.rel) {
+            out.links.push(l.clone());
+        }
+    }
+    if older.verified() > newer.verified() {
+        for k in [crate::note::VERIFIED_KEY, crate::note::VERIFIED_AT_KEY] {
+            if let Some(val) = older.field(k).cloned() {
+                out.set_field(k, val);
+            }
+        }
+    }
+    let (new_main, new_hist, new_rest) = split_history(&newer.body);
+    let (old_main, old_hist, _) = split_history(&older.body);
+    let base_paras = base.as_ref().map(|n| paragraphs(&split_history(&n.body).0)).unwrap_or_default();
+    let mut paras = paragraphs(&new_main);
+    for p in paragraphs(&old_main) {
+        if !paras.contains(&p) && !base_paras.contains(&p) {
+            paras.push(p);
+        }
+    }
+    let mut body = paras.join("\n\n");
+    let mut hist: Vec<String> = new_hist;
+    for e in old_hist {
+        if !hist.contains(&e) {
+            hist.push(e);
+        }
+    }
+    if !hist.is_empty() {
+        hist.sort_by(|x, y| x.trim_start_matches("- ").cmp(y.trim_start_matches("- ")));
+        body = format!("{}\n\n## History\n\n{}", body.trim_end(), hist.join("\n"));
+    }
+    if !new_rest.trim().is_empty() {
+        body = format!("{}\n\n{}", body.trim_end(), new_rest.trim());
+    }
+    out.body = body.trim().to_string() + "\n";
+    out.path = None;
+    Some(out.to_markdown())
+}
+
+/// The git merge driver: writes the merge of `base`, `ours` and `theirs` over `ours`, a line merge with conflict
+/// markers when they are not notes. Err when that line merge leaves conflicts, which git reads as unmerged.
+pub fn merge_files(base: &Path, ours: &Path, theirs: &Path) -> Result<bool> {
+    let (o, t) = (read_text(ours)?, read_text(theirs)?);
+    if let Some(m) = merge_texts(read_text(base).ok().as_deref(), &o, &t) {
+        atomic_write(ours, m.as_bytes())?;
+        return Ok(true);
+    }
+    let dir = ours.parent().unwrap_or(Path::new("."));
+    let out = crate::git::run(dir, &["merge-file", "-L", "ours", "-L", "base", "-L", "theirs", &path_str(ours), &path_str(base), &path_str(theirs)])?;
+    if !out.status.success() {
+        bail!("{} has conflicts the note merge could not take, fix the markers by hand", path_str(ours));
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct ResolveReport {
+    pub repo: String,
+    pub resolved: Vec<String>,
+    pub left: Vec<(String, String)>,
+}
+
+impl ResolveReport {
+    pub fn text(&self) -> String {
+        let mut s = match self.resolved.len() {
+            0 => format!("no conflicted notes merged in {}\n", self.repo),
+            n => format!("merged and staged {n} conflicted notes: {}\n", self.resolved.join(", ")),
+        };
+        for (f, why) in &self.left {
+            s.push_str(&format!("left {f}: {why}\n"));
+        }
+        if !self.resolved.is_empty() {
+            s.push_str("finish the merge or rebase with git as usual\n");
+        }
+        s
+    }
+}
+
+/// Merges every conflicted note under .breadcrumb in the checkout and stages it, for a merge made before the driver
+/// was set up or by a git that skipped it.
+pub fn resolve(repo: &Path) -> Result<ResolveReport> {
+    ensure_merge_driver(repo);
+    let top = crate::git::toplevel(repo).map(PathBuf::from).with_context(|| format!("{} is no git checkout", path_str(repo)))?;
+    let files = crate::git::ok(&top, &["diff", "--name-only", "--diff-filter=U", "--", DIR])?;
+    let mut r = ResolveReport { repo: path_str(&top), ..Default::default() };
+    for f in files.lines().map(str::trim).filter(|f| !f.is_empty()) {
+        let stage = |n: u8| crate::git::ok(&top, &["show", &format!(":{n}:{f}")]).ok().map(|t| t + "\n");
+        let (Some(ours), Some(theirs)) = (stage(2), stage(3)) else {
+            r.left.push((f.to_string(), "deleted on one side, keep or remove it with git".into()));
+            continue;
+        };
+        match merge_texts(stage(1).as_deref(), &ours, &theirs) {
+            Some(m) => {
+                atomic_write(&top.join(f), m.as_bytes())?;
+                crate::git::ok(&top, &["add", "--", f])?;
+                r.resolved.push(f.to_string());
+            }
+            None => r.left.push((f.to_string(), "not a note on both sides, fix the markers by hand".into())),
+        }
+    }
+    Ok(r)
+}
+
+pub fn resolve_at(repo: Option<&Path>, cwd: &Path) -> Result<ResolveReport> {
+    let repo = match repo {
+        Some(r) => crate::util::absolutize(r),
+        None => find_repo(cwd).or_else(|| crate::git::toplevel(cwd).map(PathBuf::from)).unwrap_or_else(|| cwd.to_path_buf()),
+    };
+    resolve(&repo)
 }

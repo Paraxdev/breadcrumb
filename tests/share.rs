@@ -225,3 +225,91 @@ fn a_worktree_gets_its_own_shared_folder_and_status_says_where_notes_wait() {
     assert_eq!(common::git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]), "lane");
     assert_eq!(share::pending(&wt).len(), 1, "the main checkout still waits, the worktree is clean");
 }
+
+fn branch_edit(r: &Path, id: &str, branch: &str, from: &str, mins: i64, f: impl Fn(&mut Note)) {
+    common::git(r, &["checkout", "-q", "-b", branch, from]);
+    let (p, mut n) = repo_note(r, id);
+    n.updated += chrono::Duration::minutes(mins);
+    f(&mut n);
+    n.path = None;
+    std::fs::write(&p, n.to_markdown()).unwrap();
+    common::git(r, &["commit", "-qam", branch]);
+}
+
+fn two_edits(r: &Path, id: &str) {
+    common::git(r, &["config", "user.name", "t"]);
+    common::git(r, &["config", "user.email", "t@example.com"]);
+    common::git(r, &["add", "-A"]);
+    common::git(r, &["commit", "-qm", "base"]);
+    common::git(r, &["branch", "base"]);
+    branch_edit(r, id, "a", "base", 1, |n| {
+        n.body = format!("{}\n\nFound the cause in the pool.\n\n## History\n\n- 2026-12-07T10:00Z: started (by a)\n", n.body.trim_end());
+        n.tags.push("auth".into());
+    });
+    branch_edit(r, id, "b", "base", 2, |n| n.body = format!("{}\n\nRetry works around it.\n\n## History\n\n- 2026-12-07T09:00Z: queued (by b)\n", n.body.trim_end()));
+}
+
+fn merged_ok(r: &Path, id: &str) {
+    let (p, n) = repo_note(r, id);
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(!text.contains("<<<<<<<") && n.tags.contains(&"auth".to_string()), "{text}");
+    let (cause, retry, b, a) = (text.find("Found the cause").unwrap(), text.find("Retry works").unwrap(), text.find("queued (by b)").unwrap(), text.find("started (by a)").unwrap());
+    assert!(retry < cause && b < a, "the newer side's text first, history by time: {text}");
+}
+
+#[test]
+fn two_branches_that_changed_one_note_merge_by_field_through_the_driver() {
+    let (dir, v) = common::vault();
+    let r = repo(dir.path());
+    ops::project_link(&v, "shared", &r, None).unwrap();
+    let t = common::add(&v, "Login times out", "task", Some("shared"), &[]);
+    share::init(&v, Some("shared"), Some(&r), "sync", &r).unwrap();
+    assert!(std::fs::read_to_string(r.join(".breadcrumb/.gitattributes")).unwrap().lines().any(|l| l == share::MERGE_ATTR));
+    assert!(common::git(&r, &["config", "--get", "merge.breadcrumb.driver"]).ends_with("share merge %O %A %B"));
+    let exe = env!("CARGO_BIN_EXE_breadcrumb").replace('\\', "/");
+    common::git(&r, &["config", "merge.breadcrumb.driver", &format!("\"{exe}\" share merge %O %A %B")]);
+    two_edits(&r, &t.id);
+    common::git(&r, &["merge", "-q", "--no-edit", "a"]);
+    merged_ok(&r, &t.id);
+}
+
+#[test]
+fn share_resolve_merges_a_note_a_merge_left_with_conflict_markers() {
+    let (dir, v) = common::vault();
+    let r = repo(dir.path());
+    ops::project_link(&v, "shared", &r, None).unwrap();
+    let t = common::add(&v, "Login times out", "task", Some("shared"), &[]);
+    share::init(&v, Some("shared"), Some(&r), "sync", &r).unwrap();
+    common::git(&r, &["config", "--remove-section", "merge.breadcrumb"]);
+    two_edits(&r, &t.id);
+    let e = breadcrumb::git::ok(&r, &["merge", "-q", "--no-edit", "a"]);
+    assert!(e.is_err(), "a line merge conflicts");
+    let pulled = share::pull(&v, &r, true).unwrap();
+    assert!(pulled.skipped.iter().any(|(_, why)| why.contains("share resolve")), "{:?}", pulled.skipped);
+
+    let res = share::resolve(&r).unwrap();
+    assert_eq!(res.resolved.len(), 1, "{}", res.text());
+    assert!(common::git(&r, &["diff", "--name-only", "--diff-filter=U"]).is_empty());
+    merged_ok(&r, &t.id);
+    assert!(common::git(&r, &["config", "--get", "merge.breadcrumb.driver"]).ends_with("share merge %O %A %B"), "resolve sets the driver up again");
+}
+
+#[test]
+fn merge_texts_keeps_what_the_older_side_added_but_not_what_the_newer_side_removed() {
+    let (_dir, v) = common::vault();
+    let n = common::add(&v, "A note", "decision", Some("app"), &[]);
+    let side = |mins: i64, body: &str| {
+        let mut c = v.get(&n.id).unwrap();
+        c.updated += chrono::Duration::minutes(mins);
+        c.body = body.into();
+        c.path = None;
+        c.to_markdown()
+    };
+    let base = side(0, "One.\n\nTwo.\n");
+    let older = side(1, "One.\n\nTwo.\n\nThree.\n");
+    let newer = side(2, "One.\n");
+    let m = share::merge_texts(Some(&base), &older, &newer).unwrap();
+    let body = Note::parse(&m, None).unwrap().body;
+    assert!(body.contains("One.") && body.contains("Three.") && !body.contains("Two."), "{body}");
+    assert!(share::merge_texts(None, "not a note", &newer).is_none());
+}
