@@ -471,3 +471,42 @@ fn a_gate_step_that_asks_for_an_image_refuses_an_empty_file_and_a_text_file() {
     assert_eq!(backlog::sniff_kind(b"\0\0\0\x18ftypmp42"), Some("video"));
     assert_eq!(backlog::sniff_kind(b"\0\x01\x02\xff"), None);
 }
+
+fn crumb_as(v: &Vault, session: &str, agent: Option<&str>, args: &[&str]) -> (bool, String, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_crumb"));
+    c.args(args).env("BREADCRUMB_HOME", &v.root).env("CLAUDE_CODE_SESSION_ID", session).env_remove("BREADCRUMB_SESSION");
+    if let Some(a) = agent {
+        c.env("BREADCRUMB_SESSION", a);
+    }
+    let o = c.output().unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string())
+}
+
+#[test]
+fn the_builders_session_under_another_name_cannot_tick_a_gate_step_and_its_other_ticks_say_so() {
+    let (d, mut v) = common::vault();
+    agents(&mut v);
+    breadcrumb::ops::project_link(&v, "app", &d.path().join("app"), None).unwrap();
+    breadcrumb::config::set_in(&v, "app", "review_gate", "src/ui/**=image: screenshot").unwrap();
+    let mut a = common::add(&v, "HUD rework", "feature", Some("app"), &[]);
+    a.set_field("paths", serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("src/ui/hud.rs".into())]));
+    v.write_note(&mut a).unwrap();
+    let (ok, _, e) = crumb_as(&v, "sess-builder-1", None, &["move", &a.id, "review", "--step", "Run it", "--by", "builder"]);
+    assert!(ok, "{e}");
+    let png = d.path().join("hud.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n0000IHDR").unwrap();
+    let png = png.to_string_lossy().to_string();
+
+    let (ok, _, e) = crumb_as(&v, "sess-builder-1", None, &["review", "pass", &a.id, "--steps", "2", "--by", "someone-else", "--evidence", "looked", "--evidence-file", &png]);
+    assert!(!ok && e.contains("another --by name in the same session is not another reviewer"), "{e}");
+
+    let (ok, _, e) = crumb_as(&v, "sess-builder-1", None, &["review", "pass", &a.id, "--steps", "1", "--by", "builder/reviewer", "--evidence", "ran it"]);
+    assert!(ok, "a plain step still passes in the same session: {e}");
+    let (_, out, _) = crumb_as(&v, "sess-other", None, &["review", "--all"]);
+    assert!(out.contains("1. Run it (by builder/reviewer, same session as builder: ran it)"), "{out}");
+
+    let (ok, _, e) = crumb_as(&v, "sess-builder-1", Some("wf-reviewer"), &["review", "pass", &a.id, "--steps", "2", "--evidence", "looked", "--evidence-file", &png]);
+    assert!(ok, "a workflow agent with its own name in the shared session ticks it: {e}");
+    let n = v.get(&a.id).unwrap();
+    assert!(backlog::open_gate_steps(&n).is_empty());
+}
