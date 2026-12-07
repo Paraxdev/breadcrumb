@@ -576,16 +576,63 @@ pub struct Gc {
     pub missing: Vec<String>,
 }
 
-fn dir_size(dir: &str) -> u64 {
-    walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()
+/// A hardlinked file's (volume, file id, link count), None for a file with one link.
+#[cfg(unix)]
+fn link_id(e: &walkdir::DirEntry, m: &std::fs::Metadata) -> Option<(u64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let _ = e;
+    (m.nlink() > 1).then(|| (m.dev(), m.ino(), m.nlink()))
 }
 
+#[cfg(windows)]
+fn link_id(e: &walkdir::DirEntry, _: &std::fs::Metadata) -> Option<(u64, u64, u64)> {
+    let h = winapi_util::Handle::from_path_any(e.path()).ok()?;
+    let i = winapi_util::file::information(&h).ok()?;
+    (i.number_of_links() > 1).then(|| (i.volume_serial_number(), i.file_index(), i.number_of_links()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_id(_: &walkdir::DirEntry, _: &std::fs::Metadata) -> Option<(u64, u64, u64)> {
+    None
+}
+
+type Linked = Vec<((u64, u64, u64), u64)>;
+
+fn dir_size(dir: &str) -> (u64, Linked) {
+    let mut plain = 0;
+    let mut linked = vec![];
+    for e in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
+        let Ok(m) = e.metadata() else { continue };
+        match link_id(&e, &m) {
+            Some(id) => linked.push((id, m.len())),
+            None => plain += m.len(),
+        }
+    }
+    (plain, linked)
+}
+
+/// Bytes each dir would free. Cargo hardlinks its outputs, so a hardlinked file counts once, in the dir where its
+/// last link was seen, and only when every link is inside these dirs.
 fn sizes(dirs: &[String]) -> HashMap<String, u64> {
     let chunks: Vec<&[String]> = dirs.chunks(dirs.len().div_ceil(8).max(1)).collect();
-    std::thread::scope(|sc| {
+    let walked: Vec<(String, (u64, Linked))> = std::thread::scope(|sc| {
         let hs: Vec<_> = chunks.into_iter().map(|c| sc.spawn(move || c.iter().map(|d| (d.clone(), dir_size(d))).collect::<Vec<_>>())).collect();
         hs.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    })
+    });
+    let mut seen: HashMap<(u64, u64), u64> = HashMap::new();
+    let mut out = HashMap::new();
+    for (dir, (plain, linked)) in walked {
+        let mut bytes = plain;
+        for ((vol, id, links), len) in linked {
+            let n = seen.entry((vol, id)).or_default();
+            *n += 1;
+            if *n == links {
+                bytes += len;
+            }
+        }
+        *out.entry(dir).or_default() += bytes;
+    }
+    out
 }
 
 fn is_dirty(path: &str) -> bool {

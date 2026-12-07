@@ -161,13 +161,18 @@ fn gc_dry_runs_then_removes_merged_and_refuses_dirty_and_unmerged() {
     let hand_build = format!("{}hand", e.build);
     fs::create_dir_all(format!("{hand_build}/debug")).unwrap();
     fs::write(format!("{hand_build}/debug/x.rlib"), vec![0u8; 5000]).unwrap();
+    fs::create_dir_all(format!("{hand_build}/debug/deps")).unwrap();
+    fs::hard_link(format!("{hand_build}/debug/x.rlib"), format!("{hand_build}/debug/deps/x.rlib")).unwrap();
+    let outside = e.repo.join("kept.bin");
+    fs::write(&outside, vec![0u8; 700]).unwrap();
+    fs::hard_link(&outside, format!("{hand_build}/debug/kept.bin")).unwrap();
 
     let l = e.layout();
     let dry = wt::gc(&e.v, &l, None, false).unwrap();
     let names: Vec<&str> = dry.cleaned.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["dirty", "hand", "merged"], "only merged worktrees, open is left out");
     assert!(dry.cleaned.iter().find(|c| c.name == "dirty").unwrap().dirty);
-    assert_eq!(dry.bytes, 5000);
+    assert_eq!(dry.bytes, 5000, "a hardlinked file counts once, one with a link outside the build dirs frees nothing");
     let text = wt::gc_text(&dry, &l);
     assert!(text.contains("dry run: 2 merged worktrees") && text.contains("1 dirty left alone"), "{text}");
     assert!(merged.exists() && hand.exists() && Path::new(&hand_build).exists(), "a dry run touches nothing");
