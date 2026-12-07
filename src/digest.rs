@@ -538,7 +538,13 @@ pub fn context_with(v: &Vault, project: Option<&str>, opts: ContextOpts) -> Resu
         todo_rows.push((true, format!("{} {}{prio}{}\n", n.handle(), crate::format::fit_title(&n.title, n.slug().as_deref()), scope_suffix(n, project))));
     }
     let items: Vec<Note> = notes.iter().filter(|n| crate::backlog::is_item(n) && !foreign(n)).cloned().collect();
-    let board = crate::backlog::context_section(&items, &all);
+    let merged = if items.iter().any(crate::backlog::done_on_branch) {
+        let cwd = opts.cwd.clone().or_else(|| std::env::current_dir().ok());
+        proj.as_ref().and_then(|p| checkout(p, cwd.as_deref())).and_then(|d| crate::git::merged_branches(&d, GIT_LIMIT)).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let board = crate::backlog::context_section(&items, &all, &merged);
     // Only the item rows of the board can be cut, its counts line and the questions it ends with always show.
     let asks = crate::question::digest_lines(&items.iter().collect::<Vec<_>>());
     let (lists, mut backlog_tail) = match board.strip_suffix(asks.as_str()) {

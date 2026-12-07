@@ -90,3 +90,34 @@ fn append_names_the_writer_from_breadcrumb_session() {
     assert!(o.status.success() && out.contains("relay-7"), "{out}");
     assert!(v.get(&a.id).unwrap().body.contains("relay-7"));
 }
+
+#[test]
+fn a_done_item_whose_branch_git_shows_merged_no_longer_counts_as_on_a_branch() {
+    let (d, v) = common::vault();
+    let repo = d.path().join("app");
+    std::fs::create_dir_all(&repo).unwrap();
+    let g = |args: &[&str]| {
+        let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        all.extend_from_slice(args);
+        common::git(&repo, &all)
+    };
+    g(&["init", "-q", "-b", "main"]);
+    g(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    for b in ["feat/kept", "feat/gone", "feat/open"] {
+        g(&["checkout", "-q", "-b", b, "main"]);
+        g(&["commit", "-q", "--allow-empty", "-m", b]);
+    }
+    g(&["checkout", "-q", "main"]);
+    g(&["merge", "-q", "--no-ff", "feat/kept", "-m", "Merge branch 'feat/kept'"]);
+    g(&["merge", "-q", "--no-ff", "feat/gone", "-m", "Merge branch 'feat/gone'"]);
+    g(&["branch", "-q", "-D", "feat/gone"]);
+    breadcrumb::ops::project_link(&v, "app", &repo, None).unwrap();
+    for b in ["feat/kept", "feat/gone", "feat/open"] {
+        let a = common::add(&v, &format!("Work on {b}"), "task", Some("app"), &[("state", "done")]);
+        let mut n = v.get(&a.id).unwrap();
+        breadcrumb::ops::edit_refs(&mut n, &[format!("branch:{b}")]).unwrap();
+        v.write_note(&mut n).unwrap();
+    }
+    let (_, out, _) = crumb(&v, &["context", "-p", "app"]);
+    assert!(out.contains("done 3 (1 on a branch, not merged)"), "a merged branch, kept or deleted, no longer counts: {out}");
+}

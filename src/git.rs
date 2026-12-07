@@ -312,6 +312,33 @@ pub fn ignored_by(dir: &Path, rel: &str) -> Option<String> {
     Some(format!("{}:{line} {pattern}", &left[..i]))
 }
 
+/// Branch names merged into the default branch (origin/HEAD, else main or master) of the checkout at `dir`: the
+/// branches that point into it, local and remote with the remote's name taken off, and the branches its recent merge
+/// commits name, which also covers a branch deleted after its merge. None when git is missing or too slow.
+pub fn merged_branches(dir: &Path, limit: std::time::Duration) -> Option<std::collections::HashSet<String>> {
+    let base = ["origin/HEAD", "main", "master"].into_iter().find(|b| resolve_commit(dir, b, limit).is_some())?;
+    let refs = run_within(dir, &["for-each-ref", "--merged", base, "--format=%(refname)", "refs/heads", "refs/remotes"], limit)?;
+    let mut out: std::collections::HashSet<String> = String::from_utf8_lossy(&refs)
+        .lines()
+        .filter_map(|r| r.strip_prefix("refs/heads/").map(str::to_string).or_else(|| r.strip_prefix("refs/remotes/").and_then(|r| r.split_once('/')).map(|(_, b)| b.to_string())))
+        .filter(|b| b != "HEAD")
+        .collect();
+    let subjects = run_within(dir, &["log", "--merges", "-n", "500", "--format=%s", base], limit).unwrap_or_default();
+    for s in String::from_utf8_lossy(&subjects).lines() {
+        let named = if let Some(r) = s.strip_prefix("Merge branch '").or_else(|| s.strip_prefix("Merge remote-tracking branch '")) {
+            r.split('\'').next().map(|b| b.split_once('/').filter(|_| s.contains("remote-tracking")).map_or(b, |(_, b)| b))
+        } else if let Some(r) = s.strip_prefix("Merge pull request #") {
+            r.split_once(" from ").and_then(|(_, b)| b.split_whitespace().next()).and_then(|b| b.split_once('/')).map(|(_, b)| b)
+        } else {
+            None
+        };
+        if let Some(b) = named.filter(|b| !b.is_empty()) {
+            out.insert(b.to_string());
+        }
+    }
+    Some(out)
+}
+
 /// Whether `rev` holds commit `sha`, false when it does not, either is unknown or git takes longer than `limit`.
 pub fn is_ancestor(dir: &Path, sha: &str, rev: &str, limit: std::time::Duration) -> bool {
     run_within(dir, &["merge-base", "--is-ancestor", sha, rev], limit).is_some()
