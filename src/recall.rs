@@ -215,6 +215,9 @@ pub struct IndexEntry {
     /// The `summary` field or the title's first sentence, see digest::summary.
     #[serde(default)]
     pub summary: String,
+    /// The body's first sentence, the why of a gotcha whose title only names the trap.
+    #[serde(default)]
+    pub why: String,
     /// A backlog item that is done, shipped or rejected.
     #[serde(default)]
     pub closed: bool,
@@ -246,7 +249,7 @@ struct PathIndex {
 /// so this costs no file reads.
 fn notes_signature(v: &Vault) -> String {
     // The version rebuilds an index written by an older binary, which lacks newer entry fields.
-    let mut parts: Vec<String> = vec!["v4".into()];
+    let mut parts: Vec<String> = vec!["v5".into()];
     for d in v.notes_dirs() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
@@ -298,6 +301,7 @@ pub fn path_index(v: &Vault) -> Vec<IndexEntry> {
                     _ => None,
                 },
                 summary: crate::digest::summary(n),
+                why: if matches!(n.kind.as_str(), "gotcha" | "decision") { crate::digest::body_lead(n) } else { String::new() },
                 closed: crate::backlog::is_item(n) && crate::backlog::is_closed(&crate::backlog::state(n)),
                 item: crate::backlog::is_item(n),
                 scope: scope_of(n),
@@ -342,17 +346,21 @@ fn place(e: &IndexEntry) -> Place {
     }
 }
 
-/// A gotcha or decision carries its why, the summary when it says more than the start of the title.
+/// A gotcha or decision carries its why: the summary when it says more than the start of the title, else the body's
+/// first sentence.
 fn file_item(rank: u8, e: &IndexEntry, stale: bool) -> String {
     if rank > 0 {
         return item(&e.id, &e.kind, &e.title, stale);
     }
     let title = crate::util::one_line(&e.title);
-    let why = e.summary.trim_end_matches("...");
-    let text = if why.is_empty() || title.starts_with(why) {
-        crate::util::truncate_chars(&title, WHY_MAX)
-    } else {
-        format!("{}: {}", crate::util::truncate_chars(&title, WHY_TITLE_MAX), crate::util::truncate_chars(&e.summary, WHY_MAX))
+    let says_more = |w: &str| {
+        let w = w.trim_end_matches("...");
+        !w.is_empty() && !title.starts_with(w)
+    };
+    let why = [&e.summary, &e.why].into_iter().find(|w| says_more(w));
+    let text = match why {
+        Some(w) => format!("{}: {}", crate::util::truncate_chars(&title, WHY_TITLE_MAX), crate::util::truncate_chars(w, WHY_MAX)),
+        None => crate::util::truncate_chars(&title, WHY_MAX),
     };
     format!("{} {} {text}{}", e.id, e.kind, if stale { STALE } else { "" })
 }

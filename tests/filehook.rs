@@ -142,3 +142,23 @@ fn the_mcp_add_result_carries_the_path_glob_hint() {
     let out = add(json!({"title": "Loader deadlocks twice", "kind": "gotcha", "project": "app", "paths": ["src/**"]}));
     assert!(!out.contains("no path glob"), "{out}");
 }
+
+#[test]
+fn a_gotcha_whose_why_is_in_its_body_shows_the_body_first_sentence() {
+    let (_d, v, root) = setup();
+    let g = ops::add(
+        &v,
+        AddReq {
+            title: "Do not reorder the plugin list".into(),
+            kind: Some("gotcha".into()),
+            project: Some("app".into()),
+            body: Some("## Why\n\nThe loader resolves hooks by index. Reordering breaks saved configs.".into()),
+            paths: vec!["src/a.ts".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let line = touch(&v, &root, "src/a.ts", "s1").expect("notes match");
+    assert!(line.contains(&format!("{} gotcha Do not reorder the plugin list: The loader resolves hooks by index.", g.id)), "{line}");
+    assert!(!line.contains("Reordering breaks"), "one sentence: {line}");
+}

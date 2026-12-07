@@ -109,6 +109,22 @@ pub fn summary(n: &Note) -> String {
     truncate_chars(&s, SUMMARY_MAX)
 }
 
+/// The first sentence of the body's first paragraph, past headings, append stamps and the History section.
+pub fn body_lead(n: &Note) -> String {
+    let body = crate::backlog::split_history(&n.body).0;
+    let mut para: Vec<&str> = vec![];
+    for l in body.lines().map(str::trim) {
+        if l.is_empty() || l.starts_with('#') || is_stamp(l) {
+            if !para.is_empty() {
+                break;
+            }
+            continue;
+        }
+        para.push(l.trim_start_matches(['-', '*', '>', ' ']));
+    }
+    truncate_chars(first_sentence(&one_line(&para.join(" "))), SUMMARY_MAX)
+}
+
 fn is_open_todo(n: &Note) -> bool {
     n.kind == "todo" && !matches!(n.field("done"), Some(serde_yaml::Value::Bool(true)))
 }
