@@ -266,10 +266,16 @@ fn set_claim(n: &mut Note, by: &str) {
     n.set_field("assignee", Value::String(by.to_string()));
     n.set_field(CLAIMED_KEY, Value::String(crate::util::fmt_time(&now())));
     // Note: only a session seen in the list can later be read as gone from it, `claude -p` may have no file at all.
-    match crate::session::find(by) {
+    // A BREADCRUMB_SESSION name is no session in the list, its claim takes the pid of the session it runs in.
+    let named_here = crate::session::agent_env().is_some_and(|e| e == by.trim()) && !by.trim().contains(char::is_whitespace);
+    let found = crate::session::find(by).or_else(|| named_here.then(|| crate::session::current().and_then(|c| crate::session::find(&c))).flatten());
+    match found {
         Some(s) => {
             let pid = s.pid.map(|p| format!(" {p}")).unwrap_or_default();
-            n.set_field(CLAIM_MACHINE_KEY, Value::String(format!("{} {by}{pid}", crate::util::machine_name())));
+            n.set_field(CLAIM_MACHINE_KEY, Value::String(format!("{} {}{pid}", crate::util::machine_name(), by.trim())));
+        }
+        None if named_here => {
+            n.set_field(CLAIM_MACHINE_KEY, Value::String(format!("{} {}", crate::util::machine_name(), by.trim())));
         }
         None => {
             n.unset_field(CLAIM_MACHINE_KEY);

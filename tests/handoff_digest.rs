@@ -517,3 +517,39 @@ fn an_old_handoff_that_names_no_items_does_not_lead_over_a_much_newer_settled_on
     let d = digest(&e);
     assert!(d.contains(&format!("Latest handoff {} (", fresh.handle())), "written within 12h of the settled one it still leads: {d}");
 }
+
+fn crumb_named(e: &Env, name: &str, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_crumb"))
+        .args(args)
+        .current_dir(&e.work)
+        .env("BREADCRUMB_HOME", &e.v.root)
+        .env("BREADCRUMB_CLAUDE_DIR", &e.claude)
+        .env("CLAUDE_CODE_SESSION_ID", A)
+        .env("BREADCRUMB_SESSION", name)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn named_agents_in_one_session_each_lead_with_their_own_handoff_and_stamp_their_claims_machine() {
+    let e = setup(&[(A, "app-a")]);
+    let first = added_id(&crumb_named(&e, "lane-a", &["add", "-k", "handoff", "-t", "Engine lane state", "-p", "app", "--body", "The copy path is half done."]));
+    tick();
+    let second = added_id(&crumb_named(&e, "lane-b", &["add", "-k", "handoff", "-t", "Docs lane state", "-p", "app", "--body", "The guide needs screenshots."]));
+    let lead = |d: &str| d.lines().find(|l| l.starts_with("Latest handoff")).unwrap_or_default().to_string();
+    let yours = |d: &str, id: &str| lead(d).starts_with(&format!("Latest handoff {} (yours, ", e.v.get(id).unwrap().handle()));
+    let d = crumb_named(&e, "lane-a", &["context", "-p", "app"]);
+    assert!(yours(&d, &first), "the name decides, not the shared session id: {d}");
+    let d = crumb_named(&e, "lane-b", &["context", "-p", "app"]);
+    assert!(yours(&d, &second), "{d}");
+    let d = crumb_named(&e, "lane-c", &["context", "-p", "app"]);
+    assert!(!lead(&d).contains("yours"), "{d}");
+
+    let item = breadcrumb::ops::add(&e.v, breadcrumb::ops::AddReq { title: "Port the loader".into(), kind: Some("task".into()), project: Some("app".into()), ..Default::default() }).unwrap();
+    crumb_named(&e, "lane-a", &["claim", &item.id]);
+    let n = e.v.get(&item.id).unwrap();
+    let rec = n.field(backlog::CLAIM_MACHINE_KEY).and_then(breadcrumb::note::yaml_scalar_string).unwrap_or_default();
+    assert!(rec.starts_with(&format!("{} lane-a ", breadcrumb::util::machine_name())), "the claim takes the pid of the session it runs in: {rec}");
+}
