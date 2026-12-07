@@ -114,6 +114,7 @@ dependencies = [
  "tempfile",
  "toml",
  "walkdir",
+ "winapi-util",
 ]
 
 [[package]]
