@@ -438,3 +438,36 @@ fn a_review_gate_step_passes_only_when_named_with_an_evidence_file_recorded_with
     let checked = serde_yaml::to_string(n.field("checked_by").unwrap()).unwrap();
     assert!(checked.contains("hud.png") && checked.contains("sha256") && checked.contains("looked at it"), "{checked}");
 }
+
+#[test]
+fn a_gate_step_that_asks_for_an_image_refuses_an_empty_file_and_a_text_file() {
+    let (d, v) = common::vault();
+    breadcrumb::ops::project_link(&v, "app", &d.path().join("app"), None).unwrap();
+    breadcrumb::config::set_in(&v, "app", "review_gate", "src/ui/**=image: screenshot at 1080p").unwrap();
+    let mut a = common::add(&v, "HUD rework", "feature", Some("app"), &[]);
+    a.set_field("paths", serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("src/ui/hud.rs".into())]));
+    v.write_note(&mut a).unwrap();
+    backlog::move_item(&v, &a.id, MoveReq { state: "review".into(), steps: vec!["Run it".into()], by: Some("builder".into()), ..Default::default() }).unwrap();
+    let pass = |f: &std::path::Path| {
+        let rb = ReviewBy { by: Some("rev".into()), evidence: Some("looked at it".into()), by_user: false, evidence_files: vec![f.to_string_lossy().to_string()] };
+        backlog::move_item(&v, &a.id, backlog::verdict_req(backlog::Verdict::Pass, rb, Some(backlog::Check::Some(vec![1, 2]))))
+    };
+
+    let empty = d.path().join("empty.png");
+    std::fs::write(&empty, b"").unwrap();
+    let e = pass(&empty).unwrap_err().to_string();
+    assert!(e.contains("is empty"), "{e}");
+    let log = d.path().join("shot.png");
+    std::fs::write(&log, b"it rendered fine, trust me\n").unwrap();
+    let e = pass(&log).unwrap_err().to_string();
+    assert!(e.contains("asks for image evidence") && e.contains("is text") && e.contains("<screenshot>"), "{e}");
+    assert!(backlog::open_gate_steps(&v.get(&a.id).unwrap()).len() == 1);
+
+    let png = d.path().join("real.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n0000IHDR").unwrap();
+    pass(&png).unwrap();
+    assert!(backlog::open_gate_steps(&v.get(&a.id).unwrap()).is_empty());
+    assert_eq!(backlog::sniff_kind(b"%PDF-1.7"), Some("pdf"));
+    assert_eq!(backlog::sniff_kind(b"\0\0\0\x18ftypmp42"), Some("video"));
+    assert_eq!(backlog::sniff_kind(b"\0\x01\x02\xff"), None);
+}

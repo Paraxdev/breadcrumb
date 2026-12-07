@@ -1245,7 +1245,7 @@ fn apply_check(n: &mut Note, which: &Check, keep_user: bool, keep_gate: bool) ->
         && keep_gate
         && let Some((i, c)) = open_gate_steps(n).into_iter().find(|(i, _)| ix.contains(i))
     {
-        bail!("step {i} of {} is a review_gate step ({c}), {}", n.id, gate_how(&n.id, i));
+        bail!("step {i} of {} is a review_gate step ({c}), {}", n.id, gate_how(&n.id, i, &c));
     }
     let mut changed = 0;
     let out: Vec<Value> = items
@@ -1366,13 +1366,54 @@ pub fn open_gate_steps(n: &Note) -> Vec<(usize, String)> {
     unmet_numbered(n).into_iter().filter(|(_, c)| is_gate_step(c)).map(|(i, c)| (i, criterion_text(&c).to_string())).collect()
 }
 
-fn gate_how(id: &str, at: usize) -> String {
-    format!("a pass that names it with an evidence file ticks it: `breadcrumb review pass {id} --steps {at} --by <name> --evidence \"what you saw\" --evidence-file <screenshot>` (MCP move verdict pass, check \"{at}\", evidence_files)")
+pub const EVIDENCE_KINDS: [&str; 4] = ["image", "video", "text", "pdf"];
+
+/// The kind of evidence a gate step asks for, the word before its first colon when it is one of EVIDENCE_KINDS, like
+/// `gate: image: screenshot at 1080p`.
+pub fn gate_kind(step: &str) -> Option<&'static str> {
+    let rest = criterion_text(step);
+    let rest = if is_gate_step(step) { &rest[GATE_PREFIX.len()..] } else { rest };
+    let (word, _) = rest.split_once(':')?;
+    EVIDENCE_KINDS.into_iter().find(|k| k.eq_ignore_ascii_case(word.trim()))
+}
+
+/// What a file holds, read from its first bytes: image, video, pdf or text, None for anything else.
+pub fn sniff_kind(b: &[u8]) -> Option<&'static str> {
+    let at = |i: usize, sig: &[u8]| b.get(i..i + sig.len()) == Some(sig);
+    if at(0, b"\x89PNG") || at(0, b"\xFF\xD8\xFF") || at(0, b"GIF8") || at(0, b"BM") || (at(0, b"RIFF") && at(8, b"WEBP")) {
+        return Some("image");
+    }
+    if at(4, b"ftyp") {
+        let image = ["avif", "avis", "heic", "heix", "mif1"].iter().any(|brand| at(8, brand.as_bytes()));
+        return Some(if image { "image" } else { "video" });
+    }
+    if at(0, b"\x1A\x45\xDF\xA3") || (at(0, b"RIFF") && at(8, b"AVI ")) {
+        return Some("video");
+    }
+    if at(0, b"%PDF") {
+        return Some("pdf");
+    }
+    let head = &b[..b.len().min(8192)];
+    let text = !head.contains(&0) && std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true);
+    if !text {
+        return None;
+    }
+    let lead = String::from_utf8_lossy(&head[..head.len().min(1024)]).to_ascii_lowercase();
+    Some(if lead.contains("<svg") { "image" } else { "text" })
+}
+
+fn gate_how(id: &str, at: usize, step: &str) -> String {
+    let file = match gate_kind(step) {
+        Some("image") => "<screenshot>".to_string(),
+        Some(k) => format!("<a {k} file>"),
+        None => "<screenshot>".to_string(),
+    };
+    format!("a pass that names it with an evidence file ticks it: `breadcrumb review pass {id} --steps {at} --by <name> --evidence \"what you saw\" --evidence-file {file}` (MCP move verdict pass, check \"{at}\", evidence_files)")
 }
 
 fn gate_hold(n: &Note, by_user: bool) -> Option<String> {
     let (at, step) = open_gate_steps(n).into_iter().next().filter(|_| !by_user)?;
-    Some(format!("{} has gate step {at} not ticked ({step}), {}", n.id, gate_how(&n.id, at)))
+    Some(format!("{} has gate step {at} not ticked ({step}), {}", n.id, gate_how(&n.id, at, &step)))
 }
 
 /// The files the commits in an item's `commit:` refs changed, read in the project's checkout, empty when unknown.
@@ -1414,16 +1455,21 @@ fn add_gate_steps(n: &mut Note, gated: &[String]) -> usize {
     if missing.is_empty() { 0 } else { add_steps(n, &missing) }
 }
 
-/// Reads each evidence file, refused when one is missing, as (absolute path, sha256).
-fn evidence_files(paths: &[String]) -> Result<Vec<(String, String)>> {
-    paths
-        .iter()
-        .map(|p| {
-            let abs = crate::util::absolutize(std::path::Path::new(p.trim()));
-            let bytes = std::fs::read(&abs).map_err(|e| anyhow::anyhow!("evidence file {} cannot be read ({e}), give a file that shows the check", crate::util::path_str(&abs)))?;
-            Ok((crate::util::path_str(&abs), crate::util::sha256_hex(&bytes)))
-        })
-        .collect()
+/// Reads each evidence file, refused when one is missing or empty, as (absolute path, sha256) with the kind each holds.
+fn evidence_files(paths: &[String]) -> Result<(Vec<(String, String)>, Vec<Option<&'static str>>)> {
+    let mut files = vec![];
+    let mut kinds = vec![];
+    for p in paths {
+        let abs = crate::util::absolutize(std::path::Path::new(p.trim()));
+        let shown = crate::util::path_str(&abs);
+        let bytes = std::fs::read(&abs).map_err(|e| anyhow::anyhow!("evidence file {shown} cannot be read ({e}), give a file that shows the check"))?;
+        if bytes.is_empty() {
+            bail!("evidence file {shown} is empty, give a file that shows the check");
+        }
+        kinds.push(sniff_kind(&bytes));
+        files.push((shown, crate::util::sha256_hex(&bytes)));
+    }
+    Ok((files, kinds))
 }
 
 /// Why a session's edit of the acceptance list does not hold where agents review: it ticks a `user:` step, or drops
@@ -1947,7 +1993,7 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
             bail!("agents review here (review_by = agent), a pass needs evidence: `breadcrumb review pass {} --by <name> --evidence \"what you ran and what you saw\"` (MCP move with verdict pass, by and evidence)", n.id);
         }
     }
-    let files = evidence_files(&req.evidence_files)?;
+    let (files, kinds) = evidence_files(&req.evidence_files)?;
     let open_gates = if req.by_user { vec![] } else { open_gate_steps(&n) };
     if req.verdict == Some(Verdict::Pass)
         && let Some((at, step)) = open_gates.first()
@@ -1955,10 +2001,17 @@ pub fn move_item(v: &Vault, id: &str, mut req: MoveReq) -> Result<MoveResult> {
         match &req.check {
             Some(Check::Some(ix)) => {
                 if let Some((g, s)) = open_gates.iter().find(|(g, _)| ix.contains(g)).filter(|_| files.is_empty()) {
-                    bail!("step {g} of {} is a review_gate step ({s}) and needs an evidence file, {}", n.id, gate_how(&n.id, *g));
+                    bail!("step {g} of {} is a review_gate step ({s}) and needs an evidence file, {}", n.id, gate_how(&n.id, *g, s));
+                }
+                for (g, s) in open_gates.iter().filter(|(g, _)| ix.contains(g)) {
+                    let Some(want) = gate_kind(s) else { continue };
+                    if !kinds.contains(&Some(want)) {
+                        let got: Vec<String> = files.iter().zip(&kinds).map(|((p, _), k)| format!("{p} is {}", k.map_or("none of image, video, text or pdf".to_string(), |k| k.to_string()))).collect();
+                        bail!("step {g} of {} asks for {want} evidence ({s}), {}, {}", n.id, got.join(", "), gate_how(&n.id, *g, s));
+                    }
                 }
             }
-            _ => bail!("gate step {at} of {} not ticked ({step}), {}, then pass the rest", n.id, gate_how(&n.id, *at)),
+            _ => bail!("gate step {at} of {} not ticked ({step}), {}, then pass the rest", n.id, gate_how(&n.id, *at, step)),
         }
     }
     if to == "rejected" && resolution.is_none() && (from != "rejected" || str_field(&n, "resolution").is_none()) {
