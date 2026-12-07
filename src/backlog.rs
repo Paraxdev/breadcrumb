@@ -288,6 +288,11 @@ pub fn done_on_branch(n: &Note) -> bool {
     state(n) == "done" && n.refs().iter().any(|r| r.starts_with("branch:")) && str_field(n, "shipped_in").is_none_or(|s| s.trim().is_empty())
 }
 
+/// `done_on_branch` with git asked: false once every branch the item names is in `merged`.
+pub fn done_on_unmerged_branch(n: &Note, merged: &std::collections::HashSet<String>) -> bool {
+    done_on_branch(n) && n.refs().iter().filter_map(|r| r.strip_prefix("branch:")).any(|b| !merged.contains(b.trim()))
+}
+
 fn is_build_ref(r: &str) -> bool {
     r.starts_with("branch:") || r.starts_with("run:")
 }
@@ -2413,13 +2418,14 @@ pub fn context_hidden(scope_notes: &[Note]) -> usize {
     scope_notes.iter().filter(|n| is_item(n) && listed_queued(n)).count().saturating_sub(CONTEXT_QUEUED)
 }
 
-pub fn context_section(scope_notes: &[Note], all: &[Note]) -> String {
+/// `merged` holds the branches git says are merged, see `git::merged_branches`.
+pub fn context_section(scope_notes: &[Note], all: &[Note], merged: &std::collections::HashSet<String>) -> String {
     let items: Vec<&Note> = scope_notes.iter().filter(|n| is_item(n)).collect();
     if items.is_empty() {
         return String::new();
     }
     let idx = Index::new(all);
-    let on_branch = items.iter().filter(|n| done_on_branch(n)).count();
+    let on_branch = items.iter().filter(|n| done_on_unmerged_branch(n, merged)).count();
     let counts: Vec<String> = STATES
         .iter()
         .map(|st| (st, items.iter().filter(|n| state(n) == *st).count()))
