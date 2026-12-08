@@ -781,6 +781,9 @@ pub enum Cmd {
     /// Back up and restore Claude Code workflow scripts (.claude/workflows)
     #[command(subcommand)]
     Workflow(WorkflowCmd),
+    /// Encrypted secrets an agent can run a command with but never read
+    #[command(subcommand, alias = "secrets")]
+    Secret(SecretCmd),
     /// Git worktrees with a warm build dir leased from a pool, tracked per project, gc once merged
     #[command(subcommand, alias = "wt")]
     Worktree(WorktreeCmd),
@@ -1218,6 +1221,56 @@ pub enum WorktreeCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum SecretCmd {
+    /// Create the store, in your own terminal
+    Init {
+        /// user: the key is wrapped by your OS account (Windows DPAPI, elsewhere a 0600 key file)
+        #[arg(long, value_enum, default_value = "user")]
+        mode: SecretMode,
+    },
+    /// Store a value read from your terminal, typed twice without echo, or from stdin with --stdin
+    Set {
+        /// Name, lowercase letters, digits, - _ . and / like blitz/panel-key
+        name: String,
+        /// What it is for, shown by list
+        #[arg(long)]
+        note: Option<String>,
+        /// Read the value from stdin instead of the terminal
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Names, notes and times, never values
+    List,
+    /// Delete a secret
+    Rm {
+        /// Secret name
+        name: String,
+    },
+    /// Run a command with secrets in its environment, its output with them replaced by ***
+    Run {
+        /// VAR=name, puts the value in the variable
+        #[arg(long, value_name = "VAR=NAME")]
+        env: Vec<String>,
+        /// VAR=name, writes the value to a private temp file deleted after the command and puts its path in the variable
+        #[arg(long, value_name = "VAR=NAME")]
+        file: Vec<String>,
+        /// The command and its arguments
+        #[arg(last = true, required = true, num_args = 1..)]
+        cmd: Vec<String>,
+    },
+    /// Print a value, only when stdin and stdout are a terminal and no agent runs the session
+    Reveal {
+        /// Secret name
+        name: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum SecretMode {
+    User,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
     /// Copy scripts into the vault and record a workflow note for each
     Save {
@@ -1613,6 +1666,8 @@ pub fn main_entry() -> i32 {
     use clap::CommandFactory;
     crate::upgrade::cleanup_old_exes();
     let args = raw_args();
+    // Note: a mistyped secret command can have a pasted value as the refused word, and the usage log lives in the git synced vault, so these commands are never logged.
+    let quiet = crate::forgive::path(&Cli::command(), &args).starts_with("secret");
     let eager = crate::forgive::eager(&Cli::command(), &args);
     if let Some(r) = &eager {
         eprintln!("note: read as `{}`", crate::forgive::line(r));
@@ -1626,7 +1681,7 @@ pub fn main_entry() -> i32 {
         Err(e) => match forgiven(e, &args) {
             Ok(x) => x,
             Err((code, line)) => {
-                if let Some(root) = vault_of(&args).or_else(|| resolve_vault_path(None).ok()) {
+                if let Some(root) = vault_of(&args).or_else(|| resolve_vault_path(None).ok()).filter(|_| !quiet) {
                     crate::usage::record(&root, (*line).clone(), Some(&cwd()));
                     crate::usage::adapt(&root, &line);
                 }
@@ -1634,7 +1689,7 @@ pub fn main_entry() -> i32 {
             }
         },
     };
-    let root = resolve_vault_path(p.cli.vault.as_deref()).ok();
+    let root = resolve_vault_path(p.cli.vault.as_deref()).ok().filter(|_| !quiet);
     let log = |outcome: &str, refused: Option<(String, Option<String>)>| {
         if let Some(root) = &root {
             let mut line = crate::usage::Line::new(p.path.clone(), outcome).with_project(p.project.as_deref());
@@ -2579,6 +2634,7 @@ fn run_cmd(cli: Cli) -> Result<i32> {
             let n = backlog::promote(&open()?, &id, &to, by.as_deref())?;
             out.emit(format!("promoted {}", backlog::item_summary(&n)), n.to_json());
         }
+        Cmd::Secret(sc) => return secret_cmd(&out, sc),
         Cmd::Workflow(wc) => return workflow_cmd(&out, &open()?, wc, &cwd),
         Cmd::Worktree(wc) => worktree_cmd(&out, &open()?, wc, &cwd)?,
         Cmd::Map(mc) => map_cmd(&out, &open()?, mc, &cwd)?,
@@ -3060,6 +3116,41 @@ fn answer_walk(out: &Out, v: &Vault, scope: &ScopeArgs, cwd: &Path, by: &str) ->
         }
     }
     println!("{done} answered");
+    Ok(0)
+}
+
+fn secret_cmd(out: &Out, sc: SecretCmd) -> Result<i32> {
+    use crate::secrets::{self, Backend, RunSpec, Store};
+    let store = Store::open_default()?;
+    match sc {
+        SecretCmd::Init { mode: SecretMode::User } => {
+            store.init(Backend::Native)?;
+            let how = if cfg!(windows) { "wrapped by your Windows account (DPAPI)" } else { "kept in a 0600 key file, which only file permissions protect" };
+            out.emit(format!("secret store at {}, master key {how}", store.path().display()), json!({"store": path_str(&store.path())}));
+        }
+        SecretCmd::Set { name, note, stdin } => {
+            secrets::valid_name(&name)?;
+            let value = Store::read_value(&secrets::TermIo, stdin)?;
+            let created = store.set(&name, &value, note.as_deref())?;
+            out.emit(format!("{} {name}", if created { "stored" } else { "updated" }), json!({"name": name, "created": created}));
+        }
+        SecretCmd::List => {
+            let metas = store.list()?;
+            let rows: Vec<String> = metas.iter().map(|m| format!("{}  updated {}{}", m.name, m.updated, m.note.as_deref().map(|n| format!("  {n}")).unwrap_or_default())).collect();
+            let text = if rows.is_empty() { "no secrets".to_string() } else { rows.join("
+") };
+            out.emit(text, json!(metas));
+        }
+        SecretCmd::Rm { name } => {
+            store.remove(&name)?;
+            out.emit(format!("removed {name}"), json!({"removed": name}));
+        }
+        SecretCmd::Run { env, file, cmd } => {
+            let spec = RunSpec { env: env.iter().map(|s| RunSpec::parse_pair(s)).collect::<Result<_>>()?, files: file.iter().map(|s| RunSpec::parse_pair(s)).collect::<Result<_>>()? };
+            return secrets::run(&store, &spec, &cmd, Box::new(std::io::stdout()), Box::new(std::io::stderr()));
+        }
+        SecretCmd::Reveal { name } => store.reveal(&name, &secrets::TermIo, &mut std::io::stdout())?,
+    }
     Ok(0)
 }
 
