@@ -16,5 +16,6 @@ Memory and backlog for agent sessions. Use MCP or CLI, not hand edits.
 - `-` reads stdin on `add`, `append`, `update --body`.
 - `crumb lease <name>` holds a build dir or runner, `leases` lists.
 - `crumb judge "..." -v <verdict>` rates crumb, `config` tunes it.
-- Notes belong to the cwd's project, or global. Never store secrets.
+- Notes belong to the cwd's project, or global. Never store secrets in notes.
+- Credentials: `secrets` lists names, `crumb secret run --env VAR=name -- cmd` uses one. Never ask for a value or try `secret reveal`, the owner stores them with `crumb secret set`.
 "#;
