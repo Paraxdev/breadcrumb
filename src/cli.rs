@@ -1230,7 +1230,7 @@ pub enum SecretCmd {
     },
     /// Store a value read from your terminal, typed twice without echo, or from stdin with --stdin
     Set {
-        /// Name, lowercase letters, digits, - _ . and / like blitz/panel-key
+        /// Name, lowercase letters, digits, hyphen, underscore, dot and slash like blitz/panel-key
         name: String,
         /// What it is for, shown by list
         #[arg(long)]

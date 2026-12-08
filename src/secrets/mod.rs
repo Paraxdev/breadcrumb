@@ -103,7 +103,7 @@ pub fn agent_list() -> String {
 }
 
 pub fn valid_name(name: &str) -> Result<()> {
-    let bad = |why: &str| Err(anyhow!("secret name '{name}' {why}, use lowercase letters, digits, - _ . and / for scoping like blitz/panel-key"));
+    let bad = |why: &str| Err(anyhow!("secret name '{name}' {why}, use lowercase letters, digits, hyphen, underscore, dot and slash for scoping like blitz/panel-key"));
     if name.is_empty() || name.len() > MAX_NAME {
         return bad("must be 1 to 128 characters");
     }

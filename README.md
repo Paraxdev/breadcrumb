@@ -17,4 +17,6 @@ Phone: install Tailscale on the PC and the phone, run `tailscale serve --bg 7878
 
 Every CLI command and MCP call is counted in the vault's ignored `.local/usage.log`, without note text, `crumb usage` shows what is used, what fails and what is never used, and a miss several sessions repeat is filed as a judgment.
 
+Secrets: `crumb secret init`, then `crumb secret set blitz/panel-key` in your own terminal (typed twice without echo, or piped with `--stdin`). Agents list names (`crumb secret list`, the MCP `secrets` tool) and run a command with a value through `crumb secret run --env TOKEN=blitz/panel-key -- deploy.sh`, which puts it in the command's environment and replaces it with `***` in the output, there is no way for an agent to print one. The store is one encrypted file at `~/.breadcrumb-secrets/store.json`, outside every vault and repo, the key wrapped by Windows DPAPI (elsewhere a 0600 key file, weaker). [AGENTS.md](AGENTS.md) has the details.
+
 Agents: read [AGENTS.md](AGENTS.md). MIT licensed.
