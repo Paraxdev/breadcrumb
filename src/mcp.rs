@@ -622,6 +622,7 @@ impl Server {
                 Some(_) => bail!("define must be an object with at least a name"),
                 None => Ok(format!("{}{}\n", format::kinds_compact(&v.load_kinds()), crate::kind::WHICH_KIND)),
             },
+            "secrets" => Ok(crate::secrets::agent_list()),
             "workflow" => {
                 let cwd = self.cwd_of(a);
                 match s(a, "action").as_deref().unwrap_or("list") {
@@ -994,6 +995,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("project.usage", r#"{"action": "usage", "days": 7}"#),
     ("project.share", r#"{"action": "share", "mode": "status|sync|pull|push|init|commit|resolve", "path": "D:/dev/myproj"}"#),
     ("kinds", r#"{"define": {"name": "runbook", "fields": ["owner:string"]}}"#),
+    ("secrets", r#"{}"#),
     ("workflow", r#"{"action": "list"}"#),
     ("workflow.save", r#"{"action": "save", "paths": ["flows/check.js"]}"#),
     ("workflow.sync", r#"{"action": "sync", "commit": true}"#),
@@ -1283,6 +1285,7 @@ pub fn tool_defs() -> Vec<Value> {
             "replace": bl(),
             "remove_fields": arr(),
         }), &["name"])}), &[])),
+        tool("secrets", "Secret names and notes, never values.", obj(json!({}), &[])),
         tool("workflow", "Vault workflow scripts.", obj(with(json!({"project": st()}), json!({
             "action": {"type": "string", "enum": ["list", "save", "install", "status", "sync"]},
             "paths": {"type": "array", "items": {"type": "string"}},
