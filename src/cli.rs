@@ -1230,7 +1230,7 @@ pub enum SecretCmd {
     },
     /// Store a value read from your terminal, typed twice without echo, or from stdin with --stdin
     Set {
-        /// Name, lowercase letters, digits, - _ . and / like myapp/api-key
+        /// Name, lowercase letters, digits, hyphen, underscore, dot and slash like myapp/api-key
         name: String,
         /// What it is for, shown by list
         #[arg(long)]
