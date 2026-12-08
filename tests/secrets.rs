@@ -358,3 +358,100 @@ fn the_mcp_secrets_tool_lists_names_and_cannot_set_or_read_a_value() {
     let srv = breadcrumb::mcp::Server { vault_root: v.root.clone(), cwd: d.path().to_path_buf() };
     assert!(srv.call_tool("secrets", &serde_json::Map::new()).is_ok());
 }
+
+const CHEAP: secrets::Kdf = secrets::Kdf { m_kib: 8, t: 1, p: 1 };
+
+fn typing(lines: &[&str]) -> FakeIo {
+    FakeIo { stdin_tty: true, typed: Mutex::new(lines.iter().map(|l| l.to_string()).collect()), ..Default::default() }
+}
+
+fn password_store() -> (tempfile::TempDir, Store) {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::at(d.path().join("secrets"));
+    s.init_password("correct horse", CHEAP).unwrap();
+    (d, s)
+}
+
+#[test]
+fn password_mode_reports_a_wrong_password_and_accepts_the_right_one() {
+    let (_d, s) = password_store();
+    assert!(s.is_password().unwrap());
+    assert!(!std::fs::read_to_string(s.path()).unwrap().contains("correct horse"));
+    let err = s.prime(&typing(&["wrong password!"])).unwrap_err();
+    assert!(err.to_string().contains("wrong password"), "{err}");
+    s.prime(&typing(&["correct horse"])).unwrap();
+    assert!(s.set("k", b"password-mode-value", None).unwrap());
+    assert!(s.unlock("nope nope nope", 60, Backend::Native).unwrap_err().to_string().contains("wrong password"));
+    let d2 = tempfile::tempdir().unwrap();
+    assert!(Store::at(d2.path().join("s")).init_password("short", CHEAP).unwrap_err().to_string().contains("at least"));
+}
+
+#[test]
+fn a_locked_password_store_needs_a_terminal_or_an_unlock_session() {
+    let (_d, s) = password_store();
+    s.prime(&typing(&["correct horse"])).unwrap();
+    s.set("k", b"password-mode-value", None).unwrap();
+    let fresh = Store::at(&s.dir);
+    let no_tty = FakeIo::default();
+    assert!(fresh.prime(&no_tty).unwrap_err().to_string().contains("unlock"));
+    let sink = || -> Box<dyn Write + Send> { Box::new(Sink::default()) };
+    assert!(secrets::run(&fresh, &spec(&[("V", "k")]), &echo("V"), sink(), sink()).unwrap_err().to_string().contains("locked"));
+    fresh.unlock("correct horse", 3600, Backend::Native).unwrap();
+    fresh.prime(&no_tty).unwrap();
+    let (_, out, _) = run_with(&Store::at(&s.dir), &spec(&[("V", "k")]), &echo("V"));
+    assert_eq!(out.trim(), "before-***-after", "{out}");
+    assert!(!std::fs::read_to_string(s.dir.join("session.json")).unwrap().contains("correct horse"));
+    assert!(fresh.lock_session());
+    assert!(Store::at(&s.dir).prime(&no_tty).is_err());
+}
+
+#[test]
+fn an_expired_unlock_is_ignored_and_deleted() {
+    let (_d, s) = password_store();
+    s.unlock("correct horse", 3600, Backend::Native).unwrap();
+    let path = s.dir.join("session.json");
+    let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    j["expires"] = 1.into();
+    std::fs::write(&path, j.to_string()).unwrap();
+    assert!(Store::at(&s.dir).prime(&FakeIo::default()).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn passwd_rewraps_the_key_and_leaves_the_entries_alone() {
+    let (_d, s) = password_store();
+    s.prime(&typing(&["correct horse"])).unwrap();
+    s.set("k", b"password-mode-value", None).unwrap();
+    let before = std::fs::read_to_string(s.path()).unwrap();
+    let entry = |t: &str| serde_json::from_str::<serde_json::Value>(t).unwrap()["entries"]["k"].clone();
+    assert!(s.passwd("not the password", "battery staple", CHEAP).is_err());
+    s.passwd("correct horse", "battery staple", CHEAP).unwrap();
+    let after = std::fs::read_to_string(s.path()).unwrap();
+    assert_eq!(entry(&before), entry(&after));
+    assert_ne!(before, after);
+    let again = Store::at(&s.dir);
+    assert!(again.prime(&typing(&["correct horse"])).is_err());
+    again.prime(&typing(&["battery staple"])).unwrap();
+    let mut out = vec![];
+    again.reveal("k", &FakeIo { stdin_tty: true, stdout_tty: true, ..Default::default() }, &mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "password-mode-value\n");
+}
+
+#[test]
+fn a_store_file_cannot_ask_for_absurd_argon2_cost() {
+    let (_d, s) = password_store();
+    let mut j: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(s.path()).unwrap()).unwrap();
+    j["key"]["m_kib"] = 4_000_000.into();
+    std::fs::write(s.path(), j.to_string()).unwrap();
+    assert!(s.unlock("correct horse", 60, Backend::Native).unwrap_err().to_string().contains("unreasonable"));
+}
+
+#[test]
+fn unlock_durations_parse() {
+    assert_eq!(secrets::parse_duration("8h").unwrap(), 8 * 3600);
+    assert_eq!(secrets::parse_duration("30m").unwrap(), 1800);
+    assert_eq!(secrets::parse_duration("2d").unwrap(), 172_800);
+    for bad in ["", "8", "h", "0h", "31d", "1w", "-1h"] {
+        assert!(secrets::parse_duration(bad).is_err(), "{bad}");
+    }
+}
