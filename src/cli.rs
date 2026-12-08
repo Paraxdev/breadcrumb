@@ -1224,7 +1224,7 @@ pub enum WorktreeCmd {
 pub enum SecretCmd {
     /// Create the store, in your own terminal
     Init {
-        /// user: the key is wrapped by your OS account (Windows DPAPI, elsewhere a 0600 key file)
+        /// user: the key is wrapped by your OS account (Windows DPAPI, elsewhere a 0600 key file), password: it comes from a password you type
         #[arg(long, value_enum, default_value = "user")]
         mode: SecretMode,
     },
@@ -1258,6 +1258,16 @@ pub enum SecretCmd {
         #[arg(last = true, required = true, num_args = 1..)]
         cmd: Vec<String>,
     },
+    /// Password mode: type the password once and cache the key for a while, so runs without a terminal work
+    Unlock {
+        /// How long the unlock lasts, like 30m, 8h or 2d
+        #[arg(long = "for", value_name = "DURATION", default_value = "8h")]
+        duration: String,
+    },
+    /// Forget the unlock cache
+    Lock,
+    /// Password mode: change the password, the entries stay as they are
+    Passwd,
     /// Print a value, only when stdin and stdout are a terminal and no agent runs the session
     Reveal {
         /// Secret name
@@ -1268,6 +1278,7 @@ pub enum SecretCmd {
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum SecretMode {
     User,
+    Password,
 }
 
 #[derive(Subcommand, Debug)]
@@ -3120,7 +3131,7 @@ fn answer_walk(out: &Out, v: &Vault, scope: &ScopeArgs, cwd: &Path, by: &str) ->
 }
 
 fn secret_cmd(out: &Out, sc: SecretCmd) -> Result<i32> {
-    use crate::secrets::{self, Backend, RunSpec, Store};
+    use crate::secrets::{self, Backend, Io as _, RunSpec, Store};
     let store = Store::open_default()?;
     match sc {
         SecretCmd::Init { mode: SecretMode::User } => {
@@ -3128,8 +3139,39 @@ fn secret_cmd(out: &Out, sc: SecretCmd) -> Result<i32> {
             let how = if cfg!(windows) { "wrapped by your Windows account (DPAPI)" } else { "kept in a 0600 key file, which only file permissions protect" };
             out.emit(format!("secret store at {}, master key {how}", store.path().display()), json!({"store": path_str(&store.path())}));
         }
+        SecretCmd::Init { mode: SecretMode::Password } => {
+            let pw = Store::read_new_password(&secrets::TermIo)?;
+            store.init_password(&pw, secrets::Kdf::default())?;
+            out.emit(format!("secret store at {}, master key behind your password, `crumb secret unlock` lets commands without a terminal use it", store.path().display()), json!({"store": path_str(&store.path())}));
+        }
+        SecretCmd::Unlock { duration } => {
+            let secs = secrets::parse_duration(&duration)?;
+            if !store.is_password()? {
+                bail!("this store is in user mode, there is nothing to unlock");
+            }
+            if !secrets::TermIo.stdin_is_tty() {
+                bail!("unlock asks for the password, run it in your own terminal");
+            }
+            let pw = secrets::TermIo.hidden_line("password: ")?;
+            store.unlock(&pw, secs, Backend::Native)?;
+            out.emit(format!("unlocked for {duration}"), json!({"unlocked_for_secs": secs}));
+        }
+        SecretCmd::Lock => {
+            let had = store.lock_session();
+            out.emit(if had { "locked" } else { "was not unlocked" }, json!({"was_unlocked": had}));
+        }
+        SecretCmd::Passwd => {
+            if !store.is_password()? {
+                bail!("this store is in user mode, it has no password");
+            }
+            let old = secrets::TermIo.hidden_line("current password: ")?;
+            let new = Store::read_new_password(&secrets::TermIo)?;
+            store.passwd(&old, &new, secrets::Kdf::default())?;
+            out.emit("password changed", json!({"changed": true}));
+        }
         SecretCmd::Set { name, note, stdin } => {
             secrets::valid_name(&name)?;
+            store.prime(&secrets::TermIo)?;
             let value = Store::read_value(&secrets::TermIo, stdin)?;
             let created = store.set(&name, &value, note.as_deref())?;
             out.emit(format!("{} {name}", if created { "stored" } else { "updated" }), json!({"name": name, "created": created}));
@@ -3137,8 +3179,7 @@ fn secret_cmd(out: &Out, sc: SecretCmd) -> Result<i32> {
         SecretCmd::List => {
             let metas = store.list()?;
             let rows: Vec<String> = metas.iter().map(|m| format!("{}  updated {}{}", m.name, m.updated, m.note.as_deref().map(|n| format!("  {n}")).unwrap_or_default())).collect();
-            let text = if rows.is_empty() { "no secrets".to_string() } else { rows.join("
-") };
+            let text = if rows.is_empty() { "no secrets".to_string() } else { rows.join("\n") };
             out.emit(text, json!(metas));
         }
         SecretCmd::Rm { name } => {
@@ -3146,6 +3187,7 @@ fn secret_cmd(out: &Out, sc: SecretCmd) -> Result<i32> {
             out.emit(format!("removed {name}"), json!({"removed": name}));
         }
         SecretCmd::Run { env, file, cmd } => {
+            store.prime(&secrets::TermIo)?;
             let spec = RunSpec { env: env.iter().map(|s| RunSpec::parse_pair(s)).collect::<Result<_>>()?, files: file.iter().map(|s| RunSpec::parse_pair(s)).collect::<Result<_>>()? };
             return secrets::run(&store, &spec, &cmd, Box::new(std::io::stdout()), Box::new(std::io::stderr()));
         }

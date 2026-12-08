@@ -5,6 +5,7 @@
 //! wrapped by the OS account (Windows DPAPI, else a 0600 key file).
 
 pub mod mask;
+mod password;
 mod run;
 pub mod wrap;
 
@@ -17,6 +18,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+pub use password::{Kdf, parse_duration};
 pub use run::{RunSpec, run};
 pub use wrap::Backend;
 
@@ -93,9 +95,7 @@ pub fn agent_list() -> String {
     match listed {
         Ok(Some(metas)) if !metas.is_empty() => {
             let rows: Vec<String> = metas.iter().map(|m| format!("{}{}", m.name, m.note.as_deref().map(|n| format!("  {n}")).unwrap_or_default())).collect();
-            format!("{}
-{USE}", rows.join("
-"))
+            format!("{}\n{USE}", rows.join("\n"))
         }
         Ok(_) => format!("no secrets stored. {USE}"),
         Err(e) => format!("secrets unavailable: {e:#}"),
@@ -152,16 +152,18 @@ pub fn outside_vault(dir: &Path, vault: Option<&Path>) -> Result<()> {
 
 pub struct Store {
     pub dir: PathBuf,
+    /// The master key once `prime` has got it from a password or an unlock session.
+    primed: std::sync::Mutex<Option<Zeroizing<Vec<u8>>>>,
 }
 
 impl Store {
     pub fn open_default() -> Result<Store> {
-        Ok(Store { dir: default_dir()? })
+        Ok(Store::at(default_dir()?))
     }
 
     /// A store in `dir`, which the caller has kept out of the vault.
     pub fn at(dir: impl Into<PathBuf>) -> Store {
-        Store { dir: dir.into() }
+        Store { dir: dir.into(), primed: std::sync::Mutex::new(None) }
     }
 
     pub fn path(&self) -> PathBuf {
@@ -207,12 +209,19 @@ impl Store {
         self.save(&StoreFile { version: VERSION, mode: "user".into(), key: block, entries: BTreeMap::new() })
     }
 
+    fn create(&self, mode: &str, block: wrap::KeyBlock) -> Result<()> {
+        self.save(&StoreFile { version: VERSION, mode: mode.into(), key: block, entries: BTreeMap::new() })
+    }
+
     pub fn mode(&self) -> Result<String> {
         Ok(self.load()?.mode)
     }
 
     fn master(&self, f: &StoreFile) -> Result<Zeroizing<Vec<u8>>> {
-        let key = wrap::unprotect(&self.dir, &f.key)?;
+        let key = match &f.key {
+            wrap::KeyBlock::Password { .. } => self.primed.lock().unwrap().clone().or_else(|| self.session_key()).ok_or_else(|| anyhow!("the store is locked, the owner runs `crumb secret unlock` in their own terminal"))?,
+            block => wrap::unprotect(&self.dir, block)?,
+        };
         if key.len() != 32 {
             bail!("the master key is {} bytes, expected 32", key.len());
         }
@@ -267,6 +276,7 @@ impl Store {
         if io.agent_session() || !io.stdin_is_tty() || !io.stdout_is_tty() {
             bail!("reveal prints a value only to a person at a terminal, an agent or a pipe gets none, use `crumb secret run --env VAR={name} -- <command>` to give a command the value");
         }
+        self.prime(io)?;
         let v = self.get(name)?;
         writeln!(out, "{}", *v)?;
         Ok(())

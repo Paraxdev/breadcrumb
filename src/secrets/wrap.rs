@@ -19,6 +19,8 @@ pub enum Backend {
 pub enum KeyBlock {
     Dpapi { blob: String },
     File,
+    /// The master key sealed under a key derived from a password with Argon2id.
+    Password { salt: String, m_kib: u32, t: u32, p: u32, nonce: String, sealed: String },
 }
 
 pub fn protect(dir: &Path, key: &[u8], backend: Backend) -> Result<KeyBlock> {
@@ -42,11 +44,31 @@ pub fn unprotect(dir: &Path, block: &KeyBlock) -> Result<Zeroizing<Vec<u8>>> {
                 bail!("this store is wrapped with Windows DPAPI and can only be opened on the Windows account that made it")
             }
         }
+        KeyBlock::Password { .. } => bail!("this store is password protected, the key comes from the password"),
         KeyBlock::File => {
             let path = dir.join(KEY_FILE);
             let text = Zeroizing::new(std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?);
             super::unhex(text.trim()).map(Zeroizing::new)
         }
+    }
+}
+
+/// Wraps a short lived key for the unlock cache, as (kind, data) for the cache file.
+pub fn seal_session(key: &[u8], backend: Backend) -> Result<(&'static str, String)> {
+    #[cfg(windows)]
+    if backend == Backend::Native {
+        return Ok(("dpapi", super::hex(&dpapi::protect(key)?)));
+    }
+    let _ = backend;
+    Ok(("plain", super::hex(key)))
+}
+
+pub fn open_session(kind: &str, data: &str) -> Result<Zeroizing<Vec<u8>>> {
+    match kind {
+        #[cfg(windows)]
+        "dpapi" => dpapi::unprotect(&super::unhex(data)?),
+        "plain" => super::unhex(data).map(Zeroizing::new),
+        other => bail!("unknown session wrap '{other}'"),
     }
 }
 
